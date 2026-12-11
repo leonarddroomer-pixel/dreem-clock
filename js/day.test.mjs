@@ -45,6 +45,22 @@ assert.equal(rx.issues[0].code, "gap"); assert.equal(rx.total, 360);
 for (const rule of ["next", "prev", "split"]) { const ry = buildDay(["x"], E3, { gapMax: 200, gapRule: rule })[0]; assert.equal(ry.total, 480, rule); }
 const rz = buildDay(["x"], [...E3, ev({ kind: "gapok", workerId: "x", at: T(9) })], { gapMax: 45 })[0];
 assert.equal(rz.issues.length, 0); assert.equal(rz.total, 360);
+// Piece work: bins with rates by block and start date, minimum wage check
+const RATES = [{ unit: "bin", rate: 30, from: "2026-01-01" }, { unit: "bin", block: "E1", rate: 35, from: "2026-01-01" }, { unit: "bin", block: "E1", rate: 40, from: "2027-01-01" }, { unit: "bag", act: "pick", rate: 5, from: "2026-01-01" }];
+const P = [ev({ kind: "team", teamId: "P", block: "E1", act: "pick", at: T(7) }), ev({ kind: "in", workerId: "p1", teamId: "P", at: T(7) }), ev({ kind: "out", workerId: "p1", at: T(15) })];
+for (let i = 0; i < 6; i++) P.push(ev({ kind: "piece", workerId: "p1", teamId: "P", block: "E1", act: "pick", unit: "bin", qty: 1, at: T(8 + i) }));
+P.push(ev({ kind: "piece", workerId: "p1", teamId: "P", block: "C6", act: "pick", unit: "bin", qty: 2, at: T(14) }));
+const wrong = ev({ kind: "piece", workerId: "p1", teamId: "P", block: "E1", act: "pick", unit: "bin", qty: 1, at: T(14, 30) }); P.push(wrong, ev({ kind: "void", ref: wrong.id, at: T(14, 31) }));
+P.push(ev({ kind: "piece", workerId: "p1", teamId: "P", block: "E1", act: "pick", unit: "crate", qty: 3, at: T(14, 40) }));
+const rp = buildDay(["p1"], P, { minWage: 30.23 }, {}, RATES, "2026-12-14")[0];
+assert.equal(rp.pieces["P|E1|pick|bin"].qty, 6); assert.equal(rp.pieces["P|E1|pick|bin"].rate, 35);
+assert.equal(rp.pieces["P|C6|pick|bin"].rate, 30);
+assert.equal(rp.pieceAmount, 6 * 35 + 2 * 30);
+assert.equal(rp.issues[0].code, "noRate");
+assert.equal(rp.minPay, Math.round(8 * 30.23 * 100) / 100); assert.equal(rp.topUp, 0);
+const rp2 = buildDay(["p1"], P, { minWage: 60 }, {}, RATES, "2026-12-14")[0]; assert.equal(rp2.topUp, 480 - 270);
+const csvP = csvLines([{ date: "2026-12-14", status: "approved", rows: [rp2] }], { p1: { name: "Piet", no: "201" } });
+assert.ok(csvP.includes(",6,bin,35.00,210.00,approved")); assert.ok(csvP.includes("NO RATE")); assert.ok(csvP.includes("Minimum wage top-up (check),,,,,210.00"));
 // SA ID
 assert.equal(parseSaId("8001015009087").ok, true);
 assert.equal(parseSaId("8001015009087").dob, "1980-01-01");

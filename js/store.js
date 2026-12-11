@@ -4,10 +4,11 @@
 //   workerFiles/{id}    {idPhoto (data URL)}  – office only (POPIA: ID copies are personal information)
 //   clockCards/{serial} {workerId, active}     – a worker's NFC card or wristband
 //   clockTags/{serial}  {farmId, block}        – the fixed NFC tag at a block entrance
-//   clockEvents/{id}    {kind in|out|team|move|void, farmId, date, at, workerId, teamId, block, act, ref, note, manual, by, byName, srv}
+//   clockEvents/{id}    {kind in|out|team|move|void|gapok|piece (+ unit, qty), farmId, date, at, workerId, teamId, block, act, ref, note, manual, by, byName, srv}
 //                       written once, never changed or deleted (the audit trail)
 //   clockDays/{farm}_{date}_{team} {roll {workerId: present|absent|late|sick|leave}, rollAt, rollBy, status open|closed|approved, …}
-//   meta/clock          {gapRule, gapMax, dayMax}
+//   meta/clock          {gapRule, gapMax, dayMax, minWage (R/h), units ["bin","bag","crate"]}
+//   clockRates/{id}     {unit, block, act, rate (R per unit), from "YYYY-MM-DD", active} – piece rates with start dates
 // Shared with the Planner: planFarms, planTeams, planBlocks, jobTypes (activities = the clocking activity codes).
 // Who may use Clock: staff.clock = "supervisor" | "office"; the owner and managers count as office.
 import { firebaseConfig, STAFF_EMAIL_DOMAIN, ORG_ID } from "./config.js";
@@ -28,12 +29,13 @@ export const db = initializeFirestore(app, { localCache: persistentLocalCache({ 
 if (EMU) { connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true }); connectFirestoreEmulator(db, "127.0.0.1", 8080); }
 
 const col = n => collection(db, "orgs", ORG_ID, n), ref = (n, id) => doc(db, "orgs", ORG_ID, n, id);
-export const state = { user: null, me: null, farms: [], teams: [], acts: [], blocks: {}, workers: [], cards: {}, tags: {}, settings: {}, staff: [], ready: 0 };
+export const state = { user: null, me: null, farms: [], teams: [], acts: [], blocks: {}, workers: [], cards: {}, tags: {}, settings: {}, rates: [], staff: [], ready: 0 };
 const listeners = new Set(), subs = [];
 export const onChange = fn => (listeners.add(fn), () => listeners.delete(fn));
 const emit = w => listeners.forEach(fn => fn(w));
 
-export const DEFAULT_SETTINGS = { gapRule: "travel", gapMax: 45, dayMax: 12 };
+// Minimum wage: R30.23 an hour from 1 March 2026 (national minimum wage, farm workers included). Office can change it.
+export const DEFAULT_SETTINGS = { gapRule: "travel", gapMax: 45, dayMax: 12, minWage: 30.23, units: ["bin", "bag", "crate"] };
 export const settings = () => ({ ...DEFAULT_SETTINGS, ...state.settings });
 export const role = () => ["owner", "manager"].includes(state.me?.role) ? "office" : (state.me?.clock || "");
 export const isOffice = () => role() === "office";
@@ -77,6 +79,7 @@ function startAll() {
   sub(col("clockCards"), s => { state.cards = {}; s.docs.forEach(d => { if (d.data().active !== false) state.cards[d.id] = d.data().workerId; }); }, 64);
   sub(col("clockTags"), s => { state.tags = {}; s.docs.forEach(d => state.tags[d.id] = d.data()); }, 128);
   sub(ref("meta", "clock"), s => state.settings = s.exists() ? s.data() : {}, 256);
+  sub(col("clockRates"), s => state.rates = rows(s).sort((a, b) => String(a.unit).localeCompare(String(b.unit)) || String(b.from).localeCompare(String(a.from))), 1024);
   if (isOwner()) sub(col("staff"), s => state.staff = rows(s).filter(p => p.active !== false).sort((a, b) => a.name.localeCompare(b.name)), 512);
 }
 
@@ -108,7 +111,8 @@ export function addEvent(e) {
   const data = {
     kind: e.kind, farmId: e.farmId, date: e.date || today(new Date(at)), at,
     workerId: e.workerId || "", teamId: e.teamId || "", block: e.block || "", act: e.act || "", ref: e.ref || "",
-    note: String(e.note || "").slice(0, 300), manual: !!e.manual, by: state.user.uid, byName: state.me?.name || "", srv: serverTimestamp()
+    note: String(e.note || "").slice(0, 300), manual: !!e.manual,
+    ...(e.kind === "piece" ? { unit: String(e.unit || "bin").slice(0, 20), qty: Math.max(1, Math.min(500, Math.round(Number(e.qty) || 1))) } : {}), by: state.user.uid, byName: state.me?.name || "", srv: serverTimestamp()
   };
   setDoc(r, data).catch(err => console.warn("event", err.code));
   return { id: r.id, ...data };
@@ -172,6 +176,13 @@ export function unlinkCard(workerId) {
   return b.commit();
 }
 export const saveTag = (serial, farmId, block) => setDoc(ref("clockTags", serial), { farmId, block, at: serverTimestamp(), by: state.user.uid });
+export function saveRate(r) {
+  const rate = Math.round(Number(r.rate) * 100) / 100;
+  if (!r.unit || !(rate > 0)) throw new Error("Pick the unit and type a rate.");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(r.from || "")) throw new Error("Pick the start date.");
+  return setDoc(doc(col("clockRates")), { unit: r.unit, block: r.block || "", act: r.act || "", rate, from: r.from, active: true, at: serverTimestamp(), by: state.user.uid, byName: state.me?.name || "" });
+}
+export const endRate = id => setDoc(ref("clockRates", id), { active: false, endedAt: serverTimestamp(), endedBy: state.user.uid }, { merge: true });
 export const saveSettings = s => setDoc(ref("meta", "clock"), { ...s, updatedAt: serverTimestamp(), updatedBy: state.user.uid }, { merge: true });
 export const setStaffClock = (uid, clock) => updateDoc(ref("staff", uid), { clock: clock || null });
 

@@ -1,6 +1,6 @@
 // dreem Clock – screens. Logic lives in day.js (pure) and store.js (data); this file only draws and wires.
 import * as S from "./store.js";
-import { buildDay, nowStatus, teamNow, fmtMins, hhmm, parseSaId, csvLines, TRAVEL } from "./day.js";
+import { buildDay, nowStatus, teamNow, fmtMins, hhmm, parseSaId, csvLines, pieceRate, TRAVEL } from "./day.js";
 import { nfcSupported, startScan, stopScan, scanning, beep, normSerial } from "./nfc.js";
 import { VERSION } from "./config.js";
 
@@ -10,7 +10,7 @@ const app = $("#app");
 const LS = { get: (k, d) => { try { return JSON.parse(localStorage.getItem("dclock-" + k)) ?? d; } catch (e) { return d; } }, set: (k, v) => { try { localStorage.setItem("dclock-" + k, JSON.stringify(v)); } catch (e) {} } };
 
 const U = {
-  view: "team", farmId: LS.get("farm", ""), teamKey: LS.get("team", ""), date: S.today(), mode: "in",
+  view: "team", farmId: LS.get("farm", ""), teamKey: LS.get("team", ""), date: S.today(), mode: "in", unit: LS.get("unit", "bin"),
   day: { events: [], days: {} }, unDay: null, sheet: null, officeTab: "days", officeDate: S.today(), q: "", busy: false
 };
 
@@ -69,7 +69,7 @@ function drawNoAccess() {
 // ---------- layout ----------
 function render() {
   if (!S.state.me || !S.canClock()) return;
-  if (S.state.ready < 511) { app.innerHTML = `<div class="splash">dreem Clock<br><small>Loading…</small></div>`; return; }
+  if ((S.state.ready & 1535) !== 1535) { app.innerHTML = `<div class="splash">dreem Clock<br><small>Loading…</small></div>`; return; }
   if (!U.farmId && S.state.farms.length === 1) U.farmId = S.state.farms[0].id;
   ensureDay();
   const tabs = [["team", "👥", "Team"], ["roll", "✅", "Roll call"], ["close", "🌙", "Close day"]].concat(S.isOffice() ? [["office", "🏢", "Office"]] : []);
@@ -131,9 +131,18 @@ function teamState() {
   return { st, inNow, notIn, elsewhere, pos, moved: moved.sort((a, b) => b.at - a.at) };
 }
 const wname = id => S.worker(id)?.name || "Unknown worker";
+const R = n => "R" + Number(n || 0).toFixed(2);
+const unitWord = (u, n) => n === 1 ? u : (u.endsWith("s") ? u : u + "s");
+// Units each worker handed in today, per unit: {workerId: {bin: 6}}
+function countsToday(events = U.day.events) {
+  const voided = new Set(events.filter(e => e.kind === "void").map(e => e.ref)), c = {};
+  events.forEach(e => { if (e.kind === "piece" && !voided.has(e.id)) { const w = c[e.workerId] ||= {}; w[e.unit] = (w[e.unit] || 0) + (Number(e.qty) || 0); } });
+  return c;
+}
+const countText = m => m ? Object.entries(m).map(([u, n]) => `${n} ${unitWord(u, n)}`).join(", ") : "";
 
 function teamHtml() {
-  const T = teamState(), past = U.date !== S.today();
+  const T = teamState(), past = U.date !== S.today(), counts = countsToday();
   const posLine = T.pos ? `${posText(T.pos)} <small>since ${hhmm(T.pos.at)}</small>` : "Not started – scan the block tag or pick the block";
   const nfc = nfcSupported();
   return `<div class="pad">
@@ -141,13 +150,14 @@ function teamHtml() {
     <div class="pos ${T.pos?.act === TRAVEL ? "travel" : ""}"><div>${posLine}</div>
       <div class="btns"><button id="setpos">${T.pos ? "Move team" : "Set block & activity"}</button>${T.pos && T.pos.act !== TRAVEL ? `<button id="travel" class="ghost">End block · travel</button>` : ""}</div></div>
     <div class="scanbar">
-      <div class="seg"><button data-mode="in" class="${U.mode === "in" ? "on" : ""}">Clock IN</button><button data-mode="out" class="${U.mode === "out" ? "on out" : ""}">Clock OUT</button></div>
+      <div class="seg"><button data-mode="in" class="${U.mode === "in" ? "on" : ""}">Clock IN</button><button data-mode="out" class="${U.mode === "out" ? "on out" : ""}">Clock OUT</button><button data-mode="count" class="${U.mode === "count" ? "on cmode" : ""}">Count</button></div>
+      ${U.mode === "count" ? `<div class="chips unitbar">${S.settings().units.map(u => `<button class="chip ${U.unit === u ? "on" : ""}" data-unit="${esc(u)}">+1 ${esc(u)}</button>`).join("")}</div><p class="muted small">Each card tap adds 1 ${esc(U.unit)} for that worker, on the block and activity they are working.</p>` : ""}
       <button id="scan" class="big ${scanning() ? "live" : ""}">${scanning() ? "📶 Scanning… tap cards on the phone" : nfc ? "📶 Start scanning cards" : "📶 NFC not available on this device"}</button>
     </div>
     ${T.moved.length ? `<div class="note">${T.moved.slice(0, 5).map(m => `↪ ${esc(wname(m.workerId))} moved to ${esc(S.teamName(m.to))} at ${hhmm(m.at)}`).join("<br>")}</div>` : ""}
     <h3>In now <span class="count">${T.inNow.length}</span></h3>
     <div class="list">${T.inNow.map(id => { const s = T.st[id]; const same = T.pos && s.block === T.pos.block && s.act === T.pos.act;
-      return `<button class="row" data-w="${id}"><b>${esc(wname(id))}</b><small>${same ? "" : esc(posText(s)) + " · "}in since ${hhmm(s.since)}</small></button>`; }).join("") || `<p class="muted">Nobody clocked in yet.</p>`}</div>
+      return `<button class="row" data-w="${id}"><b>${esc(wname(id))}</b><small>${counts[id] ? `<span class="cnt">${esc(countText(counts[id]))}</span> ` : ""}${same ? "" : esc(posText(s)) + " · "}in since ${hhmm(s.since)}</small></button>`; }).join("") || `<p class="muted">Nobody clocked in yet.</p>`}</div>
     <h3>Not in yet <span class="count">${T.notIn.length}</span></h3>
     <div class="list">${T.notIn.map(id => `<button class="row dim" data-w="${id}"><b>${esc(wname(id))}</b><small>${esc(S.worker(id)?.no || "")}</small></button>`).join("") || `<p class="muted">Everyone on the team list is in.</p>`}</div>
     ${T.elsewhere.length ? `<h3>Working in another team <span class="count">${T.elsewhere.length}</span></h3><div class="list">${T.elsewhere.map(id => `<button class="row dim" data-w="${id}"><b>${esc(wname(id))}</b><small>${esc(S.teamName(T.st[id].teamId))}</small></button>`).join("")}</div>` : ""}
@@ -156,6 +166,7 @@ function teamHtml() {
 
 function wireTeam() {
   document.querySelectorAll("[data-mode]").forEach(b => b.onclick = () => { U.mode = b.dataset.mode; render(); });
+  document.querySelectorAll("[data-unit]").forEach(b => b.onclick = () => { U.unit = b.dataset.unit; LS.set("unit", U.unit); render(); });
   $("#scan").onclick = toggleScan;
   $("#setpos").onclick = () => posSheet();
   $("#travel") && ($("#travel").onclick = () => { S.addEvent({ kind: "team", farmId: U.farmId, date: U.date, teamId: U.teamKey, act: TRAVEL, at: atFor() }); toast("Travel started. Scan the next block tag when you get there."); });
@@ -185,7 +196,7 @@ function onTag(serial) {
   if (!wid) { beep(false); return unknownCardSheet(serial); }
   const w = S.worker(wid);
   if (!w || w.active === false) { beep(false); return toast(`${w?.name || "This worker"} is not active. Ask the office.`, false); }
-  if (U.mode === "in") clockIn(wid, false); else clockOut(wid, false);
+  if (U.mode === "in") clockIn(wid, false); else if (U.mode === "out") clockOut(wid, false); else addCount(wid, 1, false);
 }
 
 function clockIn(wid, manual, note = "") {
@@ -195,6 +206,14 @@ function clockIn(wid, manual, note = "") {
   S.addEvent({ kind: "in", farmId: U.farmId, date: U.date, teamId: U.teamKey, workerId: wid, at: atFor(), manual, note });
   beep(true);
   toast(`✔ ${wname(wid)} IN${st ? ` (moved from ${S.teamName(st.teamId)})` : ""}${pos ? "" : " – now set the block and activity"}`);
+}
+// Piece work: units on the block and activity the worker is on now (or the team's, if not clocked in).
+function addCount(wid, qty, manual, note = "", unit = U.unit) {
+  const st = nowStatus([wid], U.day.events)[wid], pos = st || teamNow(U.teamKey, U.day.events);
+  if (!pos || !pos.act || pos.act === TRAVEL) { beep(false); return toast("Set the block and activity first.", false); }
+  S.addEvent({ kind: "piece", farmId: U.farmId, date: U.date, workerId: wid, teamId: st?.teamId || U.teamKey, block: pos.block, act: pos.act, unit, qty, at: atFor(), manual, note });
+  const n = (countsToday()[wid]?.[unit] || 0) + qty;
+  beep(true); toast(`✔ ${wname(wid)} +${qty} ${unit} · ${n} today${st ? "" : " (not clocked in!)"}`, !!st);
 }
 function clockOut(wid, manual, at, note = "") {
   const st = nowStatus([wid], U.day.events)[wid];
@@ -238,17 +257,22 @@ function posSheet(block = "") {
 
 function workerSheet(wid) {
   const w = S.worker(wid), st = nowStatus([wid], U.day.events)[wid];
-  const mine = U.day.events.filter(e => e.workerId === wid && ["in", "out", "move"].includes(e.kind) && !U.day.events.some(v => v.kind === "void" && v.ref === e.id)).sort((a, b) => b.at - a.at);
+  const mine = U.day.events.filter(e => e.workerId === wid && ["in", "out", "move", "piece"].includes(e.kind) && !U.day.events.some(v => v.kind === "void" && v.ref === e.id)).sort((a, b) => b.at - a.at);
+  const cnt = countsToday()[wid];
   sheet(() => `<h3>${esc(w?.name || "Worker")}</h3><p class="muted small">${esc(w?.no || "")} ${st ? "· " + esc(posText(st)) + " since " + hhmm(st.since) : "· not clocked in"}</p>
     ${st?.teamId === U.teamKey ? `<label>Clock out at <input type="time" id="w-t" value="${nowHM()}"></label><button id="w-out" class="big out">Clock out</button>
-      <button id="w-move" class="row">Move ${esc(w?.name?.split(" ")[0] || "")} alone to another block or activity</button>`
+      <button id="w-move" class="row">Move ${esc(w?.name?.split(" ")[0] || "")} alone to another block or activity</button>
+      <p class="lbl">Piece work today: ${cnt ? esc(countText(cnt)) : "none"}</p>
+      <div class="btns"><input id="w-qty" type="number" min="1" max="500" value="1" style="max-width:90px"><select id="w-unit">${S.settings().units.map(u => `<option ${u === U.unit ? "selected" : ""}>${esc(u)}</option>`).join("")}</select></div>
+      <input id="w-cnote" placeholder="Reason for typing a count (e.g. card lost)"><button id="w-count" class="row">＋ Add count by hand</button>`
       : `<label>Reason (no card, forgot card…) <input id="w-note" placeholder="Why by name?"></label><button id="w-in" class="big">Clock in to ${esc(S.teamName(U.teamKey))}</button>`}
-    ${mine.length ? `<p class="lbl">Today's scans</p><div class="list">${mine.slice(0, 6).map(e => `<div class="row flat"><span>${hhmm(e.at)} ${e.kind.toUpperCase()}${e.manual ? " ✍" : ""} <small>${esc(S.teamName(e.teamId))} ${esc(e.byName)}</small></span>${e.by === S.state.user.uid || S.isOffice() ? `<button class="mini" data-void="${e.id}">Undo</button>` : ""}</div>`).join("")}</div>` : ""}
+    ${mine.length ? `<p class="lbl">Today's scans</p><div class="list">${mine.slice(0, 8).map(e => `<div class="row flat"><span>${hhmm(e.at)} ${e.kind === "piece" ? `+${e.qty} ${esc(e.unit)}` : e.kind.toUpperCase()}${e.manual ? " ✍" : ""} <small>${esc(S.teamName(e.teamId))} ${esc(e.byName)}</small></span>${e.by === S.state.user.uid || S.isOffice() ? `<button class="mini" data-void="${e.id}">Undo</button>` : ""}</div>`).join("")}</div>` : ""}
     <button id="w-x" class="ghost">Close</button>`, () => {
     $("#w-x").onclick = closeSheet;
     $("#w-out") && ($("#w-out").onclick = () => { const t = $("#w-t").value, at = t ? timeOf(t) : atFor(), manual = !!t && Math.abs(at - Date.now()) > 120000; U.sheet = null; clockOut(wid, manual, at, manual ? "Time typed by supervisor" : ""); render(); });
     $("#w-in") && ($("#w-in").onclick = () => { const note = $("#w-note").value.trim(); if (!note) return toast("Type why you clock in by name.", false); U.sheet = null; clockIn(wid, true, note); render(); });
     $("#w-move") && ($("#w-move").onclick = () => moveOneSheet(wid));
+    $("#w-count") && ($("#w-count").onclick = () => { const n = $("#w-cnote").value.trim(), q = Math.round(+$("#w-qty").value); if (!n) return toast("Type why you add the count by hand.", false); if (!(q >= 1 && q <= 500)) return toast("Type a count from 1 to 500.", false); U.sheet = null; addCount(wid, q, true, n, $("#w-unit").value); render(); });
     document.querySelectorAll("[data-void]").forEach(b => b.onclick = () => { const reason = prompt("Why undo this scan?"); if (!reason) return; S.addEvent({ kind: "void", farmId: U.farmId, date: U.date, ref: b.dataset.void, note: reason, manual: true }); toast("Scan undone."); closeSheet(); });
   });
 }
@@ -355,8 +379,9 @@ function wireRoll() {
 
 // ---------- close the day ----------
 function dayRows(teamKey, events = U.day.events, roll = U.day.days[teamKey]?.roll || {}) {
-  const ids = [...new Set([...events.filter(e => e.workerId && e.teamId === teamKey).map(e => e.workerId), ...S.rosterOf(teamKey).map(w => w.id).filter(id => roll[id]), ...Object.keys(roll)])];
-  return buildDay(ids, events, S.settings(), roll).filter(r => r.segs.some(s => s.teamId === teamKey) || (!r.scanned && roll[r.workerId]))
+  const ids = [...new Set([...events.filter(e => e.workerId && (e.teamId === teamKey || e.kind === "piece" && e.teamId === teamKey)).map(e => e.workerId), ...S.rosterOf(teamKey).map(w => w.id).filter(id => roll[id]), ...Object.keys(roll)])];
+  const date = events.find(e => e.date)?.date || U.date;
+  return buildDay(ids, events, S.settings(), roll, S.state.rates, date).filter(r => r.segs.some(s => s.teamId === teamKey) || Object.values(r.pieces).some(p => p.teamId === teamKey) || (!r.scanned && roll[r.workerId]))
     // A worker still working in ANOTHER team is that team's business: no "no clock-out" here, and this team never clocks them out.
     .map(r => ({ ...r, issues: r.issues.filter(i => (i.code !== "noOut" || r.segs.some(s => s.to == null && s.teamId === teamKey)) && (i.code !== "noAct" || r.segs.some(s => !s.act && s.teamId === teamKey))) }));
 }
@@ -369,7 +394,10 @@ function closeHtml() {
     ${!day.rollAt ? `<p class="warn">Roll call is not saved yet.</p>` : ""}
     ${issues.length ? `<h3>To check</h3><div class="list">${issues.map(r => `<div class="card bad"><b>${esc(wname(r.workerId))}</b> <small>${fmtMins(r.total)}</small>${r.issues.map(i => `<div class="issue">⚠ ${esc(i.text)} ${fixBtn(r, i)}</div>`).join("")}</div>`).join("")}</div>
       ${issues.some(r => r.issues.some(i => i.code === "noOut")) ? `<label>Clock out everyone without a clock-out at <input type="time" id="c-t" value="${nowHM()}"></label><button id="c-allout" class="ghost">Apply to all</button>` : ""}` : `<p class="ok">✔ Every day adds up.</p>`}
-    <h3>Everyone</h3><div class="list">${rows.map(r => `<details class="card"><summary><b>${esc(wname(r.workerId))}</b> <span>${fmtMins(r.total)}${r.travel ? ` <small>(travel ${fmtMins(r.travel)})</small>` : ""}</span></summary>
+    ${rows.some(r => r.pieceUnits) ? `<p class="small">Piece work: ${rows.reduce((a, r) => a + r.pieceUnits, 0)} units · ${R(rows.reduce((a, r) => a + r.pieceAmount, 0))}${rows.some(r => r.topUp) ? ` · <span class="err">${rows.filter(r => r.topUp).length} below minimum wage (payroll tops up)</span>` : ""}</p>` : ""}
+    <h3>Everyone</h3><div class="list">${rows.map(r => `<details class="card"><summary><b>${esc(wname(r.workerId))}</b> <span>${fmtMins(r.total)}${r.travel ? ` <small>(travel ${fmtMins(r.travel)})</small>` : ""}${r.pieceUnits ? ` <small>· ${esc(countText(Object.values(r.pieces).reduce((m, p) => (m[p.unit] = (m[p.unit] || 0) + p.qty, m), {})))} · ${R(r.pieceAmount)}</small>` : ""}</span></summary>
+      ${Object.values(r.pieces).map(p => `<div class="seg-row">${p.qty} ${esc(unitWord(p.unit, p.qty))} · block ${esc(p.block || "–")} · ${esc(S.actName(p.act))} · ${p.rate == null ? `<span class="err">no rate</span>` : `${R(p.rate)} = ${R(p.amount)}`}</div>`).join("")}
+      ${r.topUp ? `<div class="seg-row err">Below minimum wage: ${fmtMins(r.total)} h × ${R(S.settings().minWage)} = ${R(r.minPay)}. Top-up ${R(r.topUp)} by payroll.</div>` : ""}
       ${r.segs.map(s => `<div class="seg-row">${hhmm(s.from)}–${s.to ? hhmm(s.to) : "…"} · ${esc(posText(s))}${s.teamId !== U.teamKey ? ` <small>${esc(S.teamName(s.teamId))}</small>` : ""}${s.gapFill ? " <small>(gap rule)</small>" : ""}</div>`).join("") || `<div class="muted small">No scans. Roll call: ${esc(r.roll || "–")}</div>`}</details>`).join("")}</div>
     ${day.status === "approved" ? "" : `<button id="c-close" class="big">${day.status === "closed" ? "Close again (after changes)" : "Close the day"}</button>`}
     ${S.isOffice() && day.status === "closed" ? `<button id="c-appr" class="big ok">Approve for payroll</button>` : ""}</div>`;
@@ -406,10 +434,10 @@ function wireClose() {
 
 // ---------- office ----------
 function officeHtml() {
-  const tabs = [["days", "Days"], ["export", "Export"], ["workers", "Workers"], ["tags", "Block tags"], ["settings", "Settings"]].concat(S.isOwner() ? [["access", "Access"]] : []);
+  const tabs = [["days", "Days"], ["export", "Export"], ["workers", "Workers"], ["rates", "Piece rates"], ["tags", "Block tags"], ["settings", "Settings"]].concat(S.isOwner() ? [["access", "Access"]] : []);
   const t = U.officeTab;
   return `<div class="pad"><div class="chips">${tabs.map(([k, l]) => `<button class="chip ${t === k ? "on" : ""}" data-ot="${k}">${l}</button>`).join("")}</div>
-    ${t === "days" ? officeDays() : t === "export" ? officeExport() : t === "workers" ? officeWorkers() : t === "tags" ? officeTags() : t === "settings" ? officeSettings() : officeAccess()}</div>`;
+    ${t === "days" ? officeDays() : t === "export" ? officeExport() : t === "workers" ? officeWorkers() : t === "rates" ? officeRates() : t === "tags" ? officeTags() : t === "settings" ? officeSettings() : officeAccess()}</div>`;
 }
 function officeDays() {
   const teams = S.state.teams.filter(x => x.farmId === U.farmId);
@@ -440,11 +468,26 @@ function officeTags() {
     <p class="muted small">${tags.length} of ${blocks.length} blocks have a tag. Missing: ${blocks.filter(b => !have.has(b.code)).map(b => esc(b.code)).join(", ") || "none"}</p>
     <div class="list">${tags.map(([id, t]) => `<div class="row flat"><b>${esc(t.block)}</b><small>${esc(id)}</small></div>`).join("")}</div>`;
 }
+function officeRates() {
+  const live = S.state.rates.filter(r => r.active !== false), old = S.state.rates.filter(r => r.active === false);
+  const line = r => `<div class="row flat"><span><b>${R(r.rate)}</b> per ${esc(r.unit)} <small>${r.block ? "block " + esc(r.block) : "all blocks"} · ${r.act ? esc(S.actName(r.act)) : "all activities"} · from ${esc(r.from)}</small></span>${r.active !== false ? `<button class="mini" data-endrate="${r.id}">End</button>` : ""}</div>`;
+  return `<p>Rates per unit, with a start date. To change a rate, add a new one from the new date: old days keep the rate that applied then. A rate for a block beats one for an activity, which beats a general rate.</p>
+    <label>Unit <select id="rt-unit">${S.settings().units.map(u => `<option>${esc(u)}</option>`).join("")}</select></label>
+    <label>Block (optional) <select id="rt-block"><option value="">All blocks</option>${S.farmBlocks(U.farmId).map(b => `<option>${esc(b.code)}</option>`).join("")}</select></label>
+    <label>Activity (optional) <select id="rt-act"><option value="">All activities</option>${S.state.acts.map(a => `<option value="${a.id}">${esc(a.label)}</option>`).join("")}</select></label>
+    <label>Rate in rand per unit <input id="rt-rate" type="number" step="0.01" min="0" inputmode="decimal"></label>
+    <label>Starts on <input id="rt-from" type="date" value="${S.today()}"></label>
+    <button id="rt-add" class="big">Add rate</button>
+    <h3>Rates in use</h3><div class="list">${live.map(line).join("") || `<p class="muted">No rates yet.</p>`}</div>
+    ${old.length ? `<h3>Ended</h3><div class="list dim">${old.map(line).join("")}</div>` : ""}`;
+}
 function officeSettings() {
   const s = S.settings();
   return `<label>Gaps between blocks <select id="s-rule">${[["travel", "Book as travel (farm overhead)"], ["next", "Give to the next block"], ["prev", "Give to the block before"], ["split", "Split between both"]].map(([k, l]) => `<option value="${k}" ${s.gapRule === k ? "selected" : ""}>${l}</option>`).join("")}</select></label>
     <label>Fill gaps up to (minutes) <input type="number" id="s-max" value="${s.gapMax}" min="0" max="240"></label>
     <label>Flag days longer than (hours) <input type="number" id="s-day" value="${s.dayMax}" min="4" max="24"></label>
+    <label>Minimum wage (rand per hour) <input type="number" id="s-min" value="${s.minWage}" step="0.01" min="0"></label>
+    <label>Piece work units, separated by commas <input id="s-units" value="${esc(s.units.join(", "))}"></label>
     <button id="s-save" class="big">Save settings</button><p class="muted small">Rules apply the same way every day, to every team.</p>`;
 }
 function officeAccess() {
@@ -465,7 +508,12 @@ function wireOffice() {
     try { await startScan(serial => { beep(true); stopScan(); tagSheet(serial); }, m => toast(m, false)); toast("Tap the block tag on the back of the phone."); }
     catch (e) { toast(e.message, false); const s = prompt("No NFC here. Type the tag's serial number to link it by hand:"); if (s) tagSheet(normSerial(s)); }
   });
-  $("#s-save") && ($("#s-save").onclick = () => { S.saveSettings({ gapRule: $("#s-rule").value, gapMax: Math.max(0, +$("#s-max").value || 0), dayMax: Math.max(4, +$("#s-day").value || 12) }); toast("Settings saved."); });
+  $("#s-save") && ($("#s-save").onclick = () => {
+    const units = [...new Set($("#s-units").value.split(",").map(u => u.trim().toLowerCase()).filter(Boolean))].slice(0, 12);
+    S.saveSettings({ gapRule: $("#s-rule").value, gapMax: Math.max(0, +$("#s-max").value || 0), dayMax: Math.max(4, +$("#s-day").value || 12), minWage: Math.max(0, Math.round((+$("#s-min").value || 0) * 100) / 100), units: units.length ? units : ["bin"] }); toast("Settings saved.");
+  });
+  $("#rt-add") && ($("#rt-add").onclick = async () => { try { await S.saveRate({ unit: $("#rt-unit").value, block: $("#rt-block").value, act: $("#rt-act").value, rate: $("#rt-rate").value, from: $("#rt-from").value }); toast("Rate added."); } catch (e) { toast(e.message, false); } });
+  document.querySelectorAll("[data-endrate]").forEach(b => b.onclick = () => { if (confirm("End this rate? Days already worked keep it; new counts won't use it.")) S.endRate(b.dataset.endrate); });
   document.querySelectorAll("[data-acc]").forEach(s => s.onchange = () => { S.setStaffClock(s.dataset.acc, s.value).then(() => toast("Saved."), e => toast(e.message, false)); });
 }
 function tagSheet(serial) {
@@ -491,7 +539,12 @@ async function exportCsv() {
         if (!rows.length) return;
         if (!all && d.status !== "approved") { skipped.push(`${date} ${t.name}`); return; }
         // Only the part of each worker's day spent in this team, so nobody is counted twice.
-        rows.forEach(r => { r.byAct = Object.fromEntries(Object.entries(r.byAct).filter(([key]) => key.startsWith(k + "|"))); });
+        rows.forEach(r => {
+          r.byAct = Object.fromEntries(Object.entries(r.byAct).filter(([key]) => key.startsWith(k + "|")));
+          r.pieces = Object.fromEntries(Object.entries(r.pieces).filter(([key]) => key.startsWith(k + "|")));
+          // The top-up check is per worker per day: show it once, on the team where they started the day.
+          if (r.segs[0]?.teamId && r.segs[0].teamId !== k) r.topUp = 0;
+        });
         out.push({ date, status: d.status || "open", rows });
       });
     });

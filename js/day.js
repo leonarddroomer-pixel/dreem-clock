@@ -8,6 +8,7 @@
 //   kind "move" one worker moved on their own {workerId, block, act}
 //   kind "void" cancels an earlier event {ref: eventId, note}
 //   kind "gapok" a person decided a long gap is not paid {workerId, at: start of the gap, note}
+//   kind "piece" units handed in (bins, bags, crates…) {workerId, teamId, block, act, unit, qty}
 // Every event has `at` = the phone's clock in ms when it was scanned (scan time rules, not sync time).
 
 export const TRAVEL = "travel";
@@ -89,10 +90,26 @@ export function fillGaps(segs, { rule = "travel", maxMin = 45, unpaid = [] } = {
 
 const mins = s => s.to == null ? 0 : Math.round((s.to - s.from) / 60000);
 
+// The rate (rand per unit) for a unit on a block and activity on a date. Rates have start dates, so old days keep
+// the rate that applied then. A rate for this exact block beats one for this activity, which beats a general one.
+// rates: [{id, unit, block?, act?, rate, from "YYYY-MM-DD", active}]
+export function pieceRate(rates, { unit, block = "", act = "", date }) {
+  let best = null, bestScore = -1;
+  for (const r of rates || []) {
+    if (r.active === false || r.unit !== unit || (r.from && date && r.from > date)) continue;
+    if (r.block && r.block !== block) continue;
+    if (r.act && r.act !== act) continue;
+    const score = (r.block ? 2 : 0) + (r.act ? 1 : 0);
+    if (score > bestScore || (score === bestScore && String(r.from || "") > String(best.from || ""))) { best = r; bestScore = score; }
+  }
+  return best;
+}
+
 // Full picture for a list of workers on one day, with the exceptions a person must look at.
 // settings: {gapRule, gapMax (min), dayMax (hours), endOfDay (ms; open records after this are "no clock-out")}
 // roll: {workerId: "present"|"absent"|"late"|"sick"|"leave"}
-export function buildDay(workerIds, events, settings = {}, roll = {}) {
+// rates and date: for piece work (see pieceRate). settings.minWage = rand per hour for the minimum wage check.
+export function buildDay(workerIds, events, settings = {}, roll = {}, rates = [], date = "") {
   const live = liveEvents(events);
   const tl = teamTimeline(live);
   const rows = workerIds.map(id => {
@@ -103,7 +120,26 @@ export function buildDay(workerIds, events, settings = {}, roll = {}) {
     const travel = segs.filter(s => s.act === TRAVEL).reduce((a, s) => a + mins(s), 0);
     const byAct = {};
     segs.forEach(s => { if (s.to != null) { const k = (s.teamId || "-") + "|" + (s.block || "-") + "|" + (s.act || "-"); byAct[k] = (byAct[k] || 0) + mins(s); } });
+    // Piece work: units per team|block|act|unit, and what they earn.
+    const pieces = {}; let pieceAmount = 0, pieceUnits = 0; const noRate = new Set();
+    live.filter(e => e.kind === "piece" && e.workerId === id).forEach(e => {
+      const k = (e.teamId || "-") + "|" + (e.block || "-") + "|" + (e.act || "-") + "|" + e.unit;
+      const p = pieces[k] ||= { teamId: e.teamId || "", block: e.block || "", act: e.act || "", unit: e.unit, qty: 0, rate: null, amount: 0 };
+      p.qty += Number(e.qty) || 0;
+    });
+    Object.values(pieces).forEach(p => {
+      const r = pieceRate(rates, { unit: p.unit, block: p.block, act: p.act, date: date || events.find(e => e.date)?.date });
+      p.rate = r ? Number(r.rate) : null; p.amount = r ? Math.round(p.qty * r.rate * 100) / 100 : 0;
+      if (!r && p.qty) noRate.add(p.unit);
+      pieceAmount += p.amount; pieceUnits += p.qty;
+    });
+    pieceAmount = Math.round(pieceAmount * 100) / 100;
+    // Minimum wage check for piece workers: what the hours would earn at the minimum wage, against piece earnings.
+    const minPay = settings.minWage ? Math.round(total / 60 * settings.minWage * 100) / 100 : 0;
+    const topUp = pieceUnits && minPay > pieceAmount ? Math.round((minPay - pieceAmount) * 100) / 100 : 0;
     const issues = [];
+    noRate.forEach(u => issues.push({ code: "noRate", text: `No rate set for ${u}` }));
+    if (pieceUnits && total === 0) issues.push({ code: "pieceNoHours", text: "Piece work but no hours clocked" });
     const open = segs.find(s => s.to == null);
     const scanned = segs.length > 0 || d.segs.length > 0;
     if (open) issues.push({ code: "noOut", text: "No clock-out" });
@@ -113,8 +149,9 @@ export function buildDay(workerIds, events, settings = {}, roll = {}) {
     if (d.transfers.length >= 3) issues.push({ code: "pingpong", text: `Moved between teams ${d.transfers.length} times` });
     const r = roll[id];
     if (scanned && (r === "absent" || r === "sick" || r === "leave")) issues.push({ code: "roll", text: `Scanned in but marked ${r}` });
-    if (!scanned && (r === "present" || r === "late")) issues.push({ code: "noScan", text: `Marked ${r} but never scanned` });
-    return { workerId: id, segs, gaps, transfers: d.transfers, total, travel, byAct, issues, scanned, roll: r || "" };
+    const anyWork = scanned || pieceUnits > 0;
+    if (!anyWork && (r === "present" || r === "late")) issues.push({ code: "noScan", text: `Marked ${r} but never scanned` });
+    return { workerId: id, segs, gaps, transfers: d.transfers, total, travel, byAct, pieces, pieceAmount, pieceUnits, minPay, topUp, issues, scanned, roll: r || "" };
   });
   return rows;
 }
@@ -158,16 +195,23 @@ export function parseSaId(raw) {
   return { ok: true, id, dob: `${year}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`, sex: +id.slice(6, 10) >= 5000 ? "M" : "F", citizen: id[10] === "0" };
 }
 
-// CSV for payroll and checking: one line per worker, day, block and activity.
+// CSV for payroll and checking: one line per worker, day, block and activity (hours), one per unit type (piece work),
+// and a line when piece earnings are below the minimum wage for the hours worked (payroll tops up).
 export function csvLines(days, names) {
   const q = v => { const s = String(v ?? ""); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
-  const out = [["Date", "Worker no", "Name", "ID number", "Team", "Block", "Activity", "Hours", "Status"].join(",")];
+  const out = [["Date", "Worker no", "Name", "ID number", "Team", "Block", "Activity", "Hours", "Units", "Unit", "Rate", "Amount", "Status"].join(",")];
+  const tn = t => t === "-" || !t ? "" : (names.__teams?.[t] || t), an = a => a === "-" || !a ? "" : (names.__acts?.[a] || a);
   days.forEach(({ date, status, rows }) => rows.forEach(r => {
     const w = names[r.workerId] || {};
+    const who = [date, w.no || r.workerId, w.name || "", w.idNumber || ""];
     Object.entries(r.byAct).forEach(([k, m]) => {
       const [team, block, act] = k.split("|");
-      out.push([date, w.no || r.workerId, w.name || "", w.idNumber || "", team === "-" ? "" : (names.__teams?.[team] || team), block === "-" ? "" : block, act === "-" ? "" : (names.__acts?.[act] || act), (m / 60).toFixed(2), status || ""].map(q).join(","));
+      out.push([...who, tn(team), block === "-" ? "" : block, an(act), (m / 60).toFixed(2), "", "", "", "", status || ""].map(q).join(","));
     });
+    Object.values(r.pieces || {}).forEach(p => {
+      out.push([...who, tn(p.teamId), p.block, an(p.act), "", p.qty, p.unit, p.rate == null ? "NO RATE" : p.rate.toFixed(2), p.amount.toFixed(2), status || ""].map(q).join(","));
+    });
+    if (r.topUp > 0) out.push([...who, "", "", "Minimum wage top-up (check)", "", "", "", "", r.topUp.toFixed(2), status || ""].map(q).join(","));
   }));
   return out.join("\n");
 }
