@@ -89,7 +89,7 @@ function render() {
   if (U.sheet) { $(".veil").onclick = closeSheet; U.sheet.wire(); }
 }
 const teamLabel = () => [S.state.farms.length > 1 ? S.state.farms.find(f => f.id === U.farmId)?.name : "", U.teamKey !== S.myCrew() ? S.teamName(U.teamKey) : "", U.date !== S.today() ? U.date : ""].filter(Boolean).join(" · ");
-function sheet(html, wire, live = false) { U.sheet = { html, wire, live }; render(); }
+function sheet(html, wire, live = false, kind = "") { U.sheet = { html, wire, live, kind }; render(); }
 function closeSheet() { U.sheet = null; render(); }
 
 function menu() {
@@ -166,9 +166,9 @@ function wireTeam() {
   // In the Android app the reader switches itself on on the Clock screen: no Start button needed.
   if (nativeNfc() && !scanning() && !U.nfcTried) { U.nfcTried = true; toggleScan(); }
   $("#setpos").onclick = () => posSheet();
-  $("#travel") && ($("#travel").onclick = () => { S.addEvent({ kind: "team", farmId: U.farmId, date: U.date, teamId: U.teamKey, act: TRAVEL, at: atFor() }); toast("Travel started. Scan the next block tag when you get there."); });
+  $("#travel") && ($("#travel").onclick = () => { const ev = S.addEvent({ kind: "team", farmId: U.farmId, date: U.date, teamId: U.teamKey, act: TRAVEL, at: atFor() }); U.lastPos = { teamKey: U.teamKey, date: U.date, block: "", act: TRAVEL, at: ev.at }; toast("Travel started. Scan the next block tag when you get there."); });
   document.querySelectorAll("[data-w]").forEach(b => b.onclick = () => workerSheet(b.dataset.w));
-  $("#addw").onclick = () => pickWorkerSheet("Clock in by name", id => clockIn(id, true));
+  $("#addw").onclick = () => pickWorkerSheet("Clock in by name", (id, note) => clockIn(id, true, note));
   $("#allout") && ($("#allout").onclick = () => allOutSheet());
 }
 // Scans on a past day are booked at noon unless a time is typed; today's scans use the real time.
@@ -199,17 +199,31 @@ function onTag(serial) {
   if (U.mode === "in") clockIn(wid, false); else if (U.mode === "out") clockOut(wid, false); else addCount(wid, 1, false);
 }
 
+// Nobody is clocked in before the crew has a block AND an activity (Leonard, 11 Dec 2026): every hour must land on
+// a block and activity. A card tapped too early is held, and clocked in as soon as the block and activity are saved.
+const crewReady = pos => !!(pos && pos.block && pos.act && pos.act !== TRAVEL);
+// The crew's position: the latest saved one, or the one this phone just set (before the database has caught up).
+function crewPos() {
+  const db = teamNow(U.teamKey, U.day.events), mine = U.lastPos;
+  return mine && mine.teamKey === U.teamKey && mine.date === U.date && (!db || mine.at > db.at) ? mine : db;
+}
 function clockIn(wid, manual, note = "") {
   const st = nowStatus([wid], U.day.events)[wid];
   if (st?.teamId === U.teamKey) { beep(true); return toast(`${wname(wid)} is already in.`); }
-  const pos = teamNow(U.teamKey, U.day.events);
+  const pos = crewPos();
+  if (!crewReady(pos)) {
+    beep(false);
+    U.pendingIn = [...(U.pendingIn || []).filter(p => p.wid !== wid), { wid, manual, note }];
+    if (U.sheet?.kind === "pos") { toast(`${wname(wid)} will be clocked in once the block and activity are saved.`, false); return render(); }
+    return posSheet();
+  }
   S.addEvent({ kind: "in", farmId: U.farmId, date: U.date, teamId: U.teamKey, workerId: wid, at: atFor(), manual, note });
   beep(true);
-  toast(`✔ ${wname(wid)} IN${st ? ` (moved from ${S.teamName(st.teamId)})` : ""}${pos ? "" : " – now set the block and activity"}`);
+  toast(`✔ ${wname(wid)} IN${st ? ` (moved from ${S.teamName(st.teamId)})` : ""} · ${pos.block} · ${S.actName(pos.act)}`);
 }
 // Piece work: units on the block and activity the worker is on now (or the team's, if not clocked in).
 function addCount(wid, qty, manual, note = "", unit = U.unit) {
-  const st = nowStatus([wid], U.day.events)[wid], pos = st || teamNow(U.teamKey, U.day.events);
+  const st = nowStatus([wid], U.day.events)[wid], pos = st || crewPos();
   if (!pos || !pos.act || pos.act === TRAVEL) { beep(false); return toast("Set the block and activity first.", false); }
   S.addEvent({ kind: "piece", farmId: U.farmId, date: U.date, workerId: wid, teamId: st?.teamId || U.teamKey, block: pos.block, act: pos.act, unit, qty, at: atFor(), manual, note });
   const n = (countsToday()[wid]?.[unit] || 0) + qty;
@@ -223,7 +237,7 @@ function clockOut(wid, manual, at, note = "") {
 }
 
 // Block + activity for the whole team (also used after scanning a block tag).
-function posSheet(block = "") {
+function posSheet(block = "", why = "") {
   const cur = teamNow(U.teamKey, U.day.events);
   const recent = LS.get("acts", []);
   let act = cur && cur.act !== TRAVEL ? cur.act : "", q = "";
@@ -231,7 +245,9 @@ function posSheet(block = "") {
   sheet(() => {
     const list = S.state.acts.filter(a => !q || (a.label + " " + a.code + " " + (a.group || "")).toLowerCase().includes(q.toLowerCase()));
     const top = recent.map(id => S.state.acts.find(a => a.id === id)).filter(Boolean);
-    return `<h3>${cur ? "Move the crew" : "Where is your crew working?"}</h3>
+    const held = (U.pendingIn || []).map(p => wname(p.wid));
+    return `<h3>${cur && cur.act !== TRAVEL ? "Move the crew" : "Where is your crew working?"}</h3>
+    ${held.length ? `<p class="warn">Choose the block and activity first. Waiting to clock in: <b>${held.map(esc).join(", ")}</b></p>` : ""}
     <label>Block <select id="p-block"><option value="">Pick the block</option>${blocks.map(b => `<option value="${esc(b.code)}" ${b.code === (block || (cur?.act !== TRAVEL ? cur?.block : "")) ? "selected" : ""}>${esc(b.code)}${b.cultivar ? " · " + esc(b.cultivar) : ""}</option>`).join("")}</select></label>
     ${block ? `<p class="ok small">✔ Block tag scanned: ${esc(block)}</p>` : ""}
     <p class="lbl">Activity ${act ? `<b>${esc(S.actName(act))}</b>` : ""}</p>
@@ -243,16 +259,21 @@ function posSheet(block = "") {
     $("#p-q").oninput = e => { q = e.target.value; const pos = e.target.selectionStart; render(); $("#p-q").focus(); $("#p-q").setSelectionRange(pos, pos); };
     document.querySelectorAll("[data-act]").forEach(b => b.onclick = () => { act = b.dataset.act; block = $("#p-block").value || block; render(); });
     $("#p-block").onchange = e => { block = e.target.value; };
-    $("#p-x").onclick = closeSheet;
+    $("#p-x").onclick = () => { if (U.pendingIn?.length) toast(`Not clocked in: ${U.pendingIn.map(p => wname(p.wid)).join(", ")}.`, false); U.pendingIn = []; closeSheet(); };
     $("#p-ok").onclick = () => {
       const b = $("#p-block").value;
       if (!b) return toast("Pick the block, or scan its tag.", false);
       if (!act) return toast("Pick the activity.", false);
-      S.addEvent({ kind: "team", farmId: U.farmId, date: U.date, teamId: U.teamKey, block: b, act, at: atFor() });
+      const ev = S.addEvent({ kind: "team", farmId: U.farmId, date: U.date, teamId: U.teamKey, block: b, act, at: atFor() });
+      U.lastPos = { teamKey: U.teamKey, date: U.date, block: b, act, at: ev.at };
+      // Clock in the cards that were tapped before the block and activity were set, a moment after the crew position.
+      const held = U.pendingIn || []; U.pendingIn = [];
+      held.forEach(p => S.addEvent({ kind: "in", farmId: U.farmId, date: U.date, teamId: U.teamKey, workerId: p.wid, at: atFor() + 1, manual: p.manual, note: p.note }));
+      if (held.length) beep(true);
       LS.set("acts", [act, ...recent.filter(x => x !== act)].slice(0, 6));
-      U.sheet = null; toast(`Crew now on block ${b} · ${S.actName(act)}`); render();
+      U.sheet = null; toast(`Crew now on block ${b} · ${S.actName(act)}${held.length ? ` · ${held.length} clocked in` : ""}`); render();
     };
-  });
+  }, false, "pos");
 }
 
 function workerSheet(wid) {
