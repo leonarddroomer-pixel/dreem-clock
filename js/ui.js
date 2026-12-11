@@ -1,7 +1,7 @@
 // dreem Clock – screens. Logic lives in day.js (pure) and store.js (data); this file only draws and wires.
 import * as S from "./store.js";
 import { buildDay, nowStatus, teamNow, fmtMins, hhmm, parseSaId, csvLines, pieceRate, TRAVEL } from "./day.js";
-import { nfcSupported, startScan, stopScan, scanning, beep, normSerial } from "./nfc.js";
+import { nfcSupported, nativeNfc, startScan, stopScan, scanning, beep, normSerial, openNfcSettings } from "./nfc.js";
 import { VERSION } from "./config.js";
 
 const $ = s => document.querySelector(s);
@@ -83,7 +83,7 @@ function render() {
     <nav>${tabs.map(([k, i, l]) => `<button data-tab="${k}" class="${U.view === k ? "on" : ""}"><span>${i}</span>${l}</button>`).join("")}</nav>
     ${U.sheet ? `<div class="veil"></div><div class="sheet">${U.sheet.html()}</div>` : ""}`;
   // A tab always shows your own crew; only Office › Days › Open shows another supervisor's crew.
-  document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { U.view = b.dataset.tab; U.sheet = null; U.teamKey = S.myCrew(); if (U.view !== "team") { stopScan(); } render(); });
+  document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { U.view = b.dataset.tab; U.sheet = null; U.teamKey = S.myCrew(); U.nfcTried = false; if (U.view !== "team") { stopScan(); } render(); });
   $("#menu").onclick = menu;
   if (U.view === "office") wireOffice(); else if (U.view === "people") wirePeople(); else if (!U.farmId) wirePickFarm(); else if (U.view === "roll") wireRoll(); else if (U.view === "close") wireClose(); else wireTeam();
   if (U.sheet) { $(".veil").onclick = closeSheet; U.sheet.wire(); }
@@ -148,7 +148,7 @@ function teamHtml() {
     <div class="scanbar">
       <div class="seg"><button data-mode="in" class="${U.mode === "in" ? "on" : ""}">Clock IN</button><button data-mode="out" class="${U.mode === "out" ? "on out" : ""}">Clock OUT</button><button data-mode="count" class="${U.mode === "count" ? "on cmode" : ""}">Count</button></div>
       ${U.mode === "count" ? `<div class="chips unitbar">${S.settings().units.map(u => `<button class="chip ${U.unit === u ? "on" : ""}" data-unit="${esc(u)}">+1 ${esc(u)}</button>`).join("")}</div><p class="muted small">Each card tap adds 1 ${esc(U.unit)} for that worker, on the block and activity they are working.</p>` : ""}
-      <button id="scan" class="big ${scanning() ? "live" : ""}">${scanning() ? "📶 Scanning… tap cards on the phone" : nfc ? "📶 Start scanning cards" : "📶 NFC not available on this device"}</button>
+      <button id="scan" class="big ${scanning() ? "live" : ""}">${scanning() ? (nativeNfc() ? "📶 Ready – tap cards on the phone" : "📶 Scanning… tap cards on the phone") : nfc ? "📶 Start scanning cards" : "📶 NFC not available on this device"}</button>
     </div>
     ${T.moved.length ? `<div class="note">${T.moved.slice(0, 5).map(m => `↪ ${esc(wname(m.workerId))} moved to ${esc(S.teamName(m.to))} at ${hhmm(m.at)}`).join("<br>")}</div>` : ""}
     <h3>In my crew now <span class="count">${T.inNow.length}</span></h3>
@@ -163,6 +163,8 @@ function wireTeam() {
   document.querySelectorAll("[data-mode]").forEach(b => b.onclick = () => { U.mode = b.dataset.mode; render(); });
   document.querySelectorAll("[data-unit]").forEach(b => b.onclick = () => { U.unit = b.dataset.unit; LS.set("unit", U.unit); render(); });
   $("#scan").onclick = toggleScan;
+  // In the Android app the reader switches itself on on the Clock screen: no Start button needed.
+  if (nativeNfc() && !scanning() && !U.nfcTried) { U.nfcTried = true; toggleScan(); }
   $("#setpos").onclick = () => posSheet();
   $("#travel") && ($("#travel").onclick = () => { S.addEvent({ kind: "team", farmId: U.farmId, date: U.date, teamId: U.teamKey, act: TRAVEL, at: atFor() }); toast("Travel started. Scan the next block tag when you get there."); });
   document.querySelectorAll("[data-w]").forEach(b => b.onclick = () => workerSheet(b.dataset.w));
@@ -175,7 +177,10 @@ const atFor = () => U.date === S.today() ? Date.now() : timeOf("12:00");
 async function toggleScan() {
   if (scanning()) { stopScan(); render(); return; }
   try { await startScan(onTag, msg => { beep(false); toast(msg, false); }); toast("Ready. Tap a card or block tag on the back of the phone."); render(); }
-  catch (e) { toast(e.name === "NotAllowedError" ? "Allow NFC for dreem Clock in Chrome, then try again." : e.message, false); }
+  catch (e) {
+    toast(e.name === "NotAllowedError" ? "Allow NFC for dreem Clock in Chrome, then try again." : e.message, false);
+    if (e.name === "NfcOff") openNfcSettings();
+  }
 }
 
 // Test hook (emulator only): window.__tag("serial") acts like a card tap.
