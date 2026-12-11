@@ -1,12 +1,15 @@
 # Builds the dreem Clock Android test app (debug APK) in the cloud.
 # Runs when android-app/ changes, or from GitHub › Actions › "Android test build" › Run workflow.
-# The APK is under the run's "Artifacts" (dreem-clock-test-apk).
+# The APK is under the run's "Artifacts" (dreem-clock-test-apk) and, for phones, on the "android-test" release:
+# https://github.com/leonarddroomer-pixel/dreem-clock/releases/download/android-test/dreem-clock.apk
 name: Android test build
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths: ['android-app/**', '.github/workflows/android.yml']
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -54,3 +57,14 @@ jobs:
           name: dreem-clock-test-apk
           path: android-app/android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30
+      - name: Publish the APK for phones (release "android-test", replaced on every build)
+        working-directory: android-app/android
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk "$RUNNER_TEMP/dreem-clock.apk"
+          gh release view android-test --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 || \
+            gh release create android-test --repo "$GITHUB_REPOSITORY" --prerelease --title "dreem Clock Android test app" \
+              --notes "Test build of the dreem Clock Android app. Open this page on the phone and tap dreem-clock.apk to install."
+          gh release upload android-test "$RUNNER_TEMP/dreem-clock.apk" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit android-test --repo "$GITHUB_REPOSITORY" --notes "Test build 1.0.${{ github.run_number }} of the dreem Clock Android app. Open this page on the phone and tap dreem-clock.apk to install."
