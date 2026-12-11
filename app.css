@@ -59,3 +59,4 @@ button.live { background: var(--blue); border-color: var(--blue); animation: pul
 .sheet button.ghost { width: 100%; margin-top: 6px; } .sheet .row { margin-bottom: 6px; }
 .seg button.on.cmode { background: var(--blue); }
 .unitbar { margin-top: 8px; } .cnt { color: var(--blue); font-weight: 600; } .list.dim { opacity: .6; }
+.cardbox { border: 1px dashed var(--line); border-radius: 10px; padding: 10px; margin: 6px 0 10px; display: flex; flex-direction: column; gap: 8px; }
