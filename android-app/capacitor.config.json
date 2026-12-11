@@ -1,0 +1,13 @@
+{
+  "appId": "com.dreemapps.clock",
+  "appName": "dreem Clock",
+  "webDir": "www",
+  "server": {
+    "url": "https://leonarddroomer-pixel.github.io/dreem-clock/",
+    "cleartext": false,
+    "errorPath": "index.html"
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}

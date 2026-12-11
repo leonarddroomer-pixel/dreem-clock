@@ -1,0 +1,13 @@
+{
+  "name": "dreem-clock-android",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Android shell (Capacitor) for dreem Clock, with a native NFC card reader. The app itself loads from GitHub Pages.",
+  "dependencies": {
+    "@capacitor/android": "^9.1.1",
+    "@capacitor/core": "^9.1.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^9.1.1"
+  }
+}
