@@ -29,7 +29,7 @@ export const db = initializeFirestore(app, { localCache: persistentLocalCache({ 
 if (EMU) { connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true }); connectFirestoreEmulator(db, "127.0.0.1", 8080); }
 
 const col = n => collection(db, "orgs", ORG_ID, n), ref = (n, id) => doc(db, "orgs", ORG_ID, n, id);
-export const state = { user: null, me: null, farms: [], teams: [], acts: [], blocks: {}, workers: [], cards: {}, tags: {}, settings: {}, rates: [], staff: [], ready: 0 };
+export const state = { user: null, me: null, farms: [], teams: [], acts: [], blocks: {}, workers: [], cards: {}, tags: {}, settings: {}, rates: [], staff: [], crewNames: {}, ready: 0 };
 const listeners = new Set(), subs = [];
 export const onChange = fn => (listeners.add(fn), () => listeners.delete(fn));
 const emit = w => listeners.forEach(fn => fn(w));
@@ -87,7 +87,16 @@ function startAll() {
 export const worker = id => state.workers.find(w => w.id === id);
 export const team = id => state.teams.find(t => t.id === id || t.farmId + "_" + t.id === id);
 export const teamKey = t => t.farmId + "_" + t.id;
-export const teamName = key => { const t = state.teams.find(x => teamKey(x) === key); return t ? t.name : key || ""; };
+// Clocking follows the supervisor, not a fixed team: each supervisor's phone clocks their own crew, "c_<uid>".
+// Workers move between crews by being scanned on another supervisor's phone. Planner teams stay as a worker's usual team.
+export const crewKey = uid => "c_" + uid;
+export const myCrew = () => crewKey(state.user.uid);
+export function noteCrews(events) { (events || []).forEach(e => { if (e.teamId?.startsWith("c_") && e.by === e.teamId.slice(2) && e.byName) state.crewNames[e.teamId] = e.byName; }); }
+export const teamName = key => {
+  if (!key) return "";
+  if (key.startsWith("c_")) { const n = key === myCrew() ? state.me?.name : state.crewNames[key] || state.staff.find(p => "c_" + p.id === key)?.name; return n ? `${n}'s crew` : "another crew"; }
+  const t = state.teams.find(x => teamKey(x) === key); return t ? t.name : key;
+};
 export const actName = id => id === "travel" ? "Travel" : (state.acts.find(a => a.id === id)?.label || id || "");
 export const actCode = id => id === "travel" ? "TRAVEL" : (state.acts.find(a => a.id === id)?.code || id || "");
 export const farmBlocks = farmId => state.blocks[farmId] || [];
@@ -119,8 +128,10 @@ export function addEvent(e) {
 }
 
 const dayId = (farmId, date, teamId) => `${farmId}_${date}_${teamId}`;
-export function saveRoll(farmId, date, teamId, roll) {
-  return setDoc(ref("clockDays", dayId(farmId, date, teamId)), { farmId, date, teamId, roll, rollAt: serverTimestamp(), rollBy: state.user.uid, rollName: state.me?.name || "", status: "open" }, { merge: true });
+// Roll call is for the whole farm: one record per farm and day. Each save merges only the people this person marked,
+// so two supervisors marking different people at the same time don't overwrite each other.
+export function saveRoll(farmId, date, marks) {
+  return setDoc(ref("clockDays", dayId(farmId, date, "roll")), { farmId, date, teamId: "roll", status: "roll", roll: marks, rollAt: serverTimestamp(), rollBy: state.user.uid, rollName: state.me?.name || "" }, { merge: true });
 }
 export function setDayStatus(farmId, date, teamId, status, extra = {}) {
   const who = status === "approved" ? { approvedAt: serverTimestamp(), approvedBy: state.user.uid, approvedName: state.me?.name || "" }

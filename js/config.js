@@ -11,4 +11,4 @@ export const firebaseConfig = {
 export const STAFF_EMAIL_DOMAIN = "staff.dreem-chat.app";
 // Account (customer) this build signs in to. Later: chosen by business code or link at sign-in.
 export const ORG_ID = "dreem";
-export const VERSION = "v2 (piece work)";
+export const VERSION = "v3 (crews)";

@@ -199,7 +199,7 @@ export function parseSaId(raw) {
 // and a line when piece earnings are below the minimum wage for the hours worked (payroll tops up).
 export function csvLines(days, names) {
   const q = v => { const s = String(v ?? ""); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
-  const out = [["Date", "Worker no", "Name", "ID number", "Team", "Block", "Activity", "Hours", "Units", "Unit", "Rate", "Amount", "Status"].join(",")];
+  const out = [["Date", "Worker no", "Name", "ID number", "Crew", "Block", "Activity", "Hours", "Units", "Unit", "Rate", "Amount", "Status"].join(",")];
   const tn = t => t === "-" || !t ? "" : (names.__teams?.[t] || t), an = a => a === "-" || !a ? "" : (names.__acts?.[a] || a);
   days.forEach(({ date, status, rows }) => rows.forEach(r => {
     const w = names[r.workerId] || {};
