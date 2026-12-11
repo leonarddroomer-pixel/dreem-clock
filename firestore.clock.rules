@@ -1,0 +1,45 @@
+    // ===== dreem Clock (attendance module) – paste inside  match /orgs/{org} { … }  =====
+    // Needs these helpers (the chat rules have similar ones per account folder):
+    function clockMe() { return get(/databases/$(db)/documents/orgs/$(org)/staff/$(request.auth.uid)).data; }
+    function clockActive() { return request.auth != null && exists(/databases/$(db)/documents/orgs/$(org)/staff/$(request.auth.uid)) && clockMe().active == true; }
+    function clockOffice() { return clockActive() && (clockMe().role in ['owner', 'manager'] || clockMe().get('clock', '') == 'office'); }
+    function clockUser() { return clockOffice() || (clockActive() && clockMe().get('clock', '') == 'supervisor'); }
+
+    match /workers/{id} {
+      allow read: if clockUser();
+      allow create: if clockUser() && request.resource.data.createdBy == request.auth.uid && request.resource.data.name is string;
+      // Office edits anything; a supervisor may only give a worker a card.
+      allow update: if clockOffice() || (clockUser() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['cardId']));
+      allow delete: if false;
+    }
+    // ID photos: only the office reads them (POPIA). Supervisors may add one with a new worker.
+    match /workerFiles/{id} {
+      allow read: if clockOffice();
+      allow create: if clockUser() && request.resource.data.by == request.auth.uid;
+      allow update: if clockOffice();
+      allow delete: if false;
+    }
+    match /clockCards/{serial} { allow read, write: if clockUser(); }
+    match /clockTags/{serial} { allow read: if clockUser(); allow write: if clockOffice(); }
+    // Scans are written once and never changed or deleted: the audit trail. Mistakes are undone with a "void" scan.
+    match /clockEvents/{id} {
+      allow read: if clockUser();
+      allow create: if clockUser()
+        && request.resource.data.by == request.auth.uid
+        && request.resource.data.kind in ['in', 'out', 'team', 'move', 'void', 'gapok']
+        && request.resource.data.farmId is string && request.resource.data.date is string && request.resource.data.date.size() == 10
+        && request.resource.data.at is int;
+      allow update, delete: if false;
+    }
+    // Team days: roll call and close by supervisors; only the office approves, and an approved day is locked for supervisors.
+    match /clockDays/{id} {
+      allow read: if clockUser();
+      allow create, update: if clockUser()
+        && (request.resource.data.status != 'approved' || clockOffice())
+        && (resource == null || resource.data.status != 'approved' || clockOffice());
+      allow delete: if false;
+    }
+    match /meta/clock { allow read: if clockUser(); allow write: if clockOffice(); }
+    // ALSO: add  || clockUser()  to the READ rule of planFarms, planTeams, planBlocks and jobTypes,
+    // so supervisors without Planner rights can see blocks, teams and activities.
+    // ===== end dreem Clock =====
