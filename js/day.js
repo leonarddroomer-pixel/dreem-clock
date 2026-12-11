@@ -139,7 +139,7 @@ export function buildDay(workerIds, events, settings = {}, roll = {}, rates = []
     const topUp = pieceUnits && minPay > pieceAmount ? Math.round((minPay - pieceAmount) * 100) / 100 : 0;
     const issues = [];
     noRate.forEach(u => issues.push({ code: "noRate", text: `No rate set for ${u}` }));
-    if (pieceUnits && total === 0) issues.push({ code: "pieceNoHours", text: "Piece work but no hours clocked" });
+    if (pieceUnits && total === 0 && !segs.some(s => s.to == null)) issues.push({ code: "pieceNoHours", text: "Piece work but no hours clocked" });
     const open = segs.find(s => s.to == null);
     const scanned = segs.length > 0 || d.segs.length > 0;
     if (open) issues.push({ code: "noOut", text: "No clock-out" });
