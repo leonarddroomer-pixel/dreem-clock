@@ -1,7 +1,7 @@
-    // ===== dreem Clock (attendance module) – paste inside  match /orgs/{org} { … }  =====
+    // ===== dreem Clock (attendance module): live in dreem-chat rules since 11 Dec 2026, inside match /orgs/{orgId} =====
     // Needs these helpers (the chat rules have similar ones per account folder):
-    function clockMe() { return get(/databases/$(db)/documents/orgs/$(org)/staff/$(request.auth.uid)).data; }
-    function clockActive() { return request.auth != null && exists(/databases/$(db)/documents/orgs/$(org)/staff/$(request.auth.uid)) && clockMe().active == true; }
+    function clockMe() { return get(/databases/$(db)/documents/orgs/$(orgId)/staff/$(request.auth.uid)).data; }
+    function clockActive() { return request.auth != null && exists(/databases/$(db)/documents/orgs/$(orgId)/staff/$(request.auth.uid)) && clockMe().active == true; }
     function clockOffice() { return clockActive() && (clockMe().role in ['owner', 'manager'] || clockMe().get('clock', '') == 'office'); }
     function clockUser() { return clockOffice() || (clockActive() && clockMe().get('clock', '') == 'supervisor'); }
 
@@ -26,9 +26,10 @@
       allow read: if clockUser();
       allow create: if clockUser()
         && request.resource.data.by == request.auth.uid
-        && request.resource.data.kind in ['in', 'out', 'team', 'move', 'void', 'gapok']
+        && request.resource.data.kind in ['in', 'out', 'team', 'move', 'void', 'gapok', 'piece']
         && request.resource.data.farmId is string && request.resource.data.date is string && request.resource.data.date.size() == 10
-        && request.resource.data.at is int;
+        && request.resource.data.at is int
+        && (request.resource.data.kind != 'piece' || (request.resource.data.qty is int && request.resource.data.qty >= 1 && request.resource.data.qty <= 500 && request.resource.data.unit is string));
       allow update, delete: if false;
     }
     // Team days: roll call and close by supervisors; only the office approves, and an approved day is locked for supervisors.
@@ -40,6 +41,8 @@
       allow delete: if false;
     }
     match /meta/clock { allow read: if clockUser(); allow write: if clockOffice(); }
+    // Piece rates: office sets them; a rate is never deleted, only ended, so old days keep their rate.
+    match /clockRates/{id} { allow read: if clockUser(); allow create, update: if clockOffice(); allow delete: if false; }
     // ALSO: add  || clockUser()  to the READ rule of planFarms, planTeams, planBlocks and jobTypes,
     // so supervisors without Planner rights can see blocks, teams and activities.
     // ===== end dreem Clock =====
