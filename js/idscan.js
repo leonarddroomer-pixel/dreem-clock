@@ -2,7 +2,7 @@
 //   Smart ID card: PDF417 on the back = SURNAME|NAMES|SEX|NATIONALITY|ID NUMBER|DATE OF BIRTH|COUNTRY OF BIRTH|STATUS|…
 //   Green ID book: a 1-D barcode (Code 39) with the 13-digit ID number only.
 // The photo is read on the phone (never sent anywhere) and is not kept: only the filled-in fields are saved.
-// Uses the phone's own barcode reader (BarcodeDetector) when Chrome has one, else ZXing (js/vendor/zxing.min.js,
+// Uses the phone's own barcode reader (BarcodeDetector) when Chrome has one, else ZXing (js/zxing.min.js,
 // Apache 2.0, cached by the service worker so it also works offline).
 
 const titleCase = s => String(s || "").toLowerCase().replace(/(^|[\s'-])\p{L}/gu, m => m.toUpperCase()).trim();
@@ -27,7 +27,7 @@ function loadZxing() {
   if (window.ZXing) return Promise.resolve(window.ZXing);
   return zxing ||= new Promise((ok, no) => {
     const s = document.createElement("script");
-    s.src = new URL("./vendor/zxing.min.js", import.meta.url).href;
+    s.src = new URL("./zxing.min.js", import.meta.url).href;
     s.onload = () => window.ZXing ? ok(window.ZXing) : no(new Error("Barcode reader didn't load."));
     s.onerror = () => { zxing = null; no(new Error("Barcode reader didn't load. Open the app once with signal.")); };
     document.head.appendChild(s);
