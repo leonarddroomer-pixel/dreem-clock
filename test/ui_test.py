@@ -1,0 +1,147 @@
+# Browser test of dreem Clock against the in-memory Firebase stand-in (no real data touched).
+import json, subprocess, time, sys
+from playwright.sync_api import sync_playwright
+srv = subprocess.Popen([sys.executable, "-m", "http.server", "8765"], cwd="/home/claude/dreem-clock", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(1)
+O = "orgs/dreem/"
+seed = {
+  O+"staff/u1": {"name": "Pieter Supervisor", "role": "staff", "clock": "supervisor", "active": True},
+  O+"staff/u2": {"name": "Leonard", "role": "owner", "active": True},
+  O+"staff/u3": {"name": "Brian", "role": "staff", "active": True},
+  O+"loginNames/pieter": {"name": "Pieter Supervisor"}, O+"loginNames/leonard": {"name": "Leonard"}, O+"loginNames/brian": {"name": "Brian"},
+  O+"planFarms/df": {"name": "dreemFRUIT"},
+  O+"planTeams/df_t1": {"farmId": "df", "id": "t1", "name": "Team 1", "active": True, "order": 1},
+  O+"planTeams/df_t2": {"farmId": "df", "id": "t2", "name": "Team 2", "active": True, "order": 2},
+  O+"planBlocks/df_C6": {"farmId": "df", "code": "C6", "cultivar": "Forelle", "shape": "[[-33.5404784,19.2310771],[-33.5401386,19.2303582],[-33.5392265,19.2308679],[-33.5395797,19.2316457]]"}, O+"planBlocks/df_D2": {"farmId": "df", "code": "D2", "cultivar": "Packham", "shape": "[[-33.5328243,19.2299184],[-33.5321893,19.2305996],[-33.5329808,19.2313775],[-33.5336023,19.2307338]]"},
+  O+"jobTypes/prune": {"code": "110", "label": "Pruning", "group": "Winter"}, O+"jobTypes/thin": {"code": "120", "label": "Thinning", "group": "Summer"},
+  O+"workers/w1": {"name": "Sipho Dlamini", "no": "101", "teamId": "df_t1", "farmId": "df", "active": True, "cardId": "c1"},
+  O+"workers/w2": {"name": "Thandi Mokoena", "no": "102", "teamId": "df_t1", "farmId": "df", "active": True, "cardId": "c2"},
+  O+"workers/w3": {"name": "Johan Adams", "no": "103", "teamId": "df_t1", "farmId": "df", "active": True, "cardId": "c3"},
+  O+"clockCards/c1": {"workerId": "w1", "active": True}, O+"clockCards/c2": {"workerId": "w2", "active": True}, O+"clockCards/c3": {"workerId": "w3", "active": True},
+  O+"clockRates/r1": {"unit": "bin", "rate": 30, "from": "2026-01-01", "active": True},
+  O+"clockTags/aa01": {"farmId": "df", "block": "C6"}, O+"clockTags/aa02": {"farmId": "df", "block": "D2"},
+}
+users = {"pieter@staff.dreem-chat.app": {"uid": "u1", "pin": "123456"}, "leonard@staff.dreem-chat.app": {"uid": "u2", "pin": "654321"}, "brian@staff.dreem-chat.app": {"uid": "u3", "pin": "111111"}}
+init = "window.__fakeDB = JSON.parse(sessionStorage.getItem('db') || %s); window.__fakeUsers = %s; window.__shift = 0; Object.defineProperty(navigator, 'geolocation', { value: { watchPosition: ok => { const f = () => ok({ coords: { latitude: -33.5398, longitude: 19.2310, accuracy: 8 } }); setTimeout(f, 0); setInterval(f, 300); return 1; }, clearWatch: () => {} } }); const __n = Date.now.bind(Date); Date.now = () => __n() + window.__shift; addEventListener('beforeunload', () => sessionStorage.setItem('db', JSON.stringify(window.__fakeDB)));" % (json.dumps(json.dumps(seed)), json.dumps(users))
+errors = []
+def shot(p, name): p.screenshot(path=f"/home/claude/dreem-clock/test/shots/{name}.png")
+with sync_playwright() as pw:
+    b = pw.chromium.launch(args=["--no-proxy-server"])
+    ctx = b.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, service_workers="block")
+    ctx.add_init_script(init)
+    for m in ["app", "auth", "firestore"]:
+        ctx.route(f"https://www.gstatic.com/firebasejs/11.0.2/firebase-{m}.js", lambda r, req=None, m=m: r.fulfill(path=f"/home/claude/dreem-clock/test/fake/firebase-{m}.js", content_type="text/javascript"))
+    p = ctx.new_page(); p.on("dialog", lambda d: d.accept()); p.on("pageerror", lambda e: errors.append(str(e))); p.on("console", lambda m: m.type == "error" and errors.append(m.text))
+    p.on("requestfailed", lambda r: print("FAIL", r.url, r.failure)); p.goto("http://localhost:8765/index.html?emu=1", wait_until="commit"); p.wait_for_selector("#who option[value=pieter]", state="attached")
+    shot(p, "01-signin")
+    p.select_option("#who", "pieter"); p.fill("#pin", "123456"); p.click("#go")
+    # No team to pick: straight to the supervisor's own crew
+    p.wait_for_selector("#scan"); shot(p, "03-crew-empty")
+    assert "Yard scan" in p.inner_text("main")
+    # Workers tab: set someone up before clocking, card tapped now
+    p.click("[data-tab=people]"); p.wait_for_selector("#w-new"); p.click("#w-new"); p.wait_for_selector("#f-name")
+    p.fill("#f-id", "8001015009087"); p.fill("#f-name", "Nomsa Khumalo"); p.fill("#f-no", "104")
+    p.evaluate("window.__nextCard = 'ec99'"); p.click("#f-card"); p.wait_for_timeout(200); shot(p, "02-new-worker")
+    assert "Card ready" in p.inner_text(".sheet")
+    p.click("#f-next"); p.wait_for_timeout(300)
+    p.fill("#f-name", "Piet Later"); p.click("#f-ok"); p.wait_for_timeout(300)
+    nomsa = p.evaluate("Object.entries(window.__fakeDB).find(([k,v]) => k.includes('/workers/') && v.name === 'Nomsa Khumalo')")
+    assert nomsa and nomsa[1]["dob"] == "1980-01-01" and nomsa[1]["cardId"] == "ec99", nomsa
+    p.click("[data-pf=nocard]"); p.wait_for_timeout(100); shot(p, "02b-workers")
+    assert "Piet Later" in p.inner_text("main") and "Nomsa" not in p.inner_text("main")
+    piet = p.evaluate("Object.entries(window.__fakeDB).find(([k,v]) => k.includes('/workers/') && v.name === 'Piet Later')[0].split('/').pop()")
+    p.click(f"[data-ew={piet}]"); p.wait_for_selector("#cs-tap"); p.evaluate("window.__nextCard = 'ab12'"); p.click("#cs-tap"); p.wait_for_timeout(300)
+    assert p.evaluate(f"window.__fakeDB['orgs/dreem/workers/{piet}'].cardId") == "ab12"
+    p.click("[data-tab=team]"); p.wait_for_selector("#scan")
+    kinds = lambda: p.evaluate("Object.entries(window.__fakeDB).filter(([k]) => k.includes('/clockEvents/')).map(([k,v]) => v.kind + ':' + (v.workerId||v.block||''))")
+    # YARD: anyone, any phone. Sipho, Thandi, Johan clock in; a double tap counts once.
+    assert "Yard scan" in p.inner_text("main")
+    for c in ["c1", "c2", "c3", "c1"]: p.evaluate(f"window.__tag('{c}')"); p.wait_for_timeout(150)
+    shot(p, "03b-yard")
+    assert kinds().count("att:w1") == 1 and "not on a crew yet 3" in p.inner_text("main").lower(), (kinds(), p.inner_text("main"))
+    # BLOCK: cards tapped before the block and activity are set are held, then put on the crew once it is saved.
+    p.evaluate("window.__shift = 12*60000"); p.click("[data-mode=block]")
+    p.evaluate("window.__tag('c1')"); p.wait_for_selector("#p-ok"); p.evaluate("window.__tag('c2')"); p.wait_for_timeout(200)
+    assert "Waiting to go on your crew: Sipho Dlamini, Thandi Mokoena" in p.inner_text(".sheet"), p.inner_text(".sheet")
+    p.select_option("#p-block", "C6"); p.click("button.row[data-act=prune]"); shot(p, "04-block-sheet"); p.click("#p-ok"); p.wait_for_timeout(300)
+    p.evaluate("window.__tag('ec99')"); p.wait_for_timeout(200)   # Nomsa: no yard scan, the block scan clocks her in
+    assert "no yard scan" in p.inner_text("#toast"), p.inner_text("#toast")
+    p.evaluate("window.__tag('c1')"); p.wait_for_timeout(300); shot(p, "05-team-in")
+    assert "in my crew now 3" in p.inner_text("main").lower(), p.inner_text("main")
+    assert not any(k.startswith("out:") for k in kinds())
+    p.click("[data-mode=count]"); p.click("[data-unit=bin]")
+    for _ in range(2): p.evaluate("window.__tag('c1')"); p.wait_for_timeout(150)
+    p.wait_for_timeout(200); shot(p, "05b-count")
+    assert "2 bins" in p.inner_text("main"), p.inner_text("main")
+    p.click("[data-mode=block]")
+    p.click("#travel"); p.wait_for_timeout(200); shot(p, "08-travel")
+    p.evaluate("window.__tag('aa02')"); p.wait_for_selector("#p-ok"); p.click("button.row[data-act=thin]"); p.click("#p-ok"); p.wait_for_timeout(200)
+    # LUNCH: Sipho scans out and back in at the yard, then the block scan; the expected list shows him until then.
+    p.evaluate("window.__shift = 4*3600000"); p.click("[data-mode=yard]"); p.evaluate("window.__tag('c1')"); p.wait_for_timeout(200)
+    assert "OUT" in p.inner_text("#toast"), p.inner_text("#toast")
+    p.evaluate("window.__shift = 4*3600000 + 45*60000"); p.evaluate("window.__tag('c1')"); p.wait_for_timeout(200)
+    assert "IN" in p.inner_text("#toast")
+    p.click("[data-mode=block]"); p.wait_for_timeout(200); shot(p, "08b-expected")
+    m = p.inner_text("main")
+    assert "expected" in m.lower() and "Sipho Dlamini" in m and "not on any crew for over 30 min: Johan Adams" in m, m
+    p.evaluate("window.__tag('c1')"); p.wait_for_timeout(200)
+    assert "in my crew now 3" in p.inner_text("main").lower()
+    p.click("#menu"); p.click("#m-out"); p.wait_for_selector("#who option[value=leonard]", state="attached")
+    p.select_option("#who", "leonard"); p.fill("#pin", "654321"); p.click("#go"); p.wait_for_selector("#scan")
+    p.evaluate("window.__tag('aa01')"); p.wait_for_selector("#p-ok"); p.click("button.row[data-act=prune]"); p.click("#p-ok")
+    p.evaluate("window.__tag('c2')"); p.wait_for_timeout(300)
+    assert "in my crew now 1" in p.inner_text("main").lower(), p.inner_text("main")
+    p.click("#menu"); p.click("#m-out"); p.wait_for_selector("#who option[value=pieter]", state="attached")
+    p.select_option("#who", "pieter"); p.fill("#pin", "123456"); p.click("#go"); p.wait_for_selector("#scan"); p.wait_for_timeout(300); shot(p, "09-moved-note")
+    assert "moved to Leonard's crew" in p.inner_text("main"), p.inner_text("main")
+    p.click("[data-tab=roll]"); p.wait_for_selector("#r-save"); p.click("[data-rf=all]"); p.click("[data-r='w3|sick']"); shot(p, "10-roll"); p.click("#r-save"); p.wait_for_timeout(200)
+    roll = p.evaluate("window.__fakeDB[Object.keys(window.__fakeDB).find(k => k.endsWith('_roll'))].roll")
+    assert roll["w3"] == "sick" and roll["w1"] == "present", roll
+    p.evaluate("window.__shift = 10*3600000")
+    p.click("[data-tab=close]"); p.wait_for_selector("#c-close"); shot(p, "11-close")
+    m = p.inner_text("main")
+    assert "R60.00" in m and "Johan" not in m, m
+    assert "m from block D2" in m, m
+    locs = p.evaluate("Object.values(window.__fakeDB).filter(v => v.kind === 'att' && v.loc).length")
+    assert locs >= 3, locs
+    p.click("#c-allout"); p.wait_for_timeout(300); shot(p, "12-close-after")
+    p.click("#c-close"); p.wait_for_timeout(300)
+    assert not p.query_selector("[data-tab=office]")
+    ev = kinds(); print("events:", ev)
+    assert "out:w2" not in ev, "Pieter must not clock out Thandi, who is in Leonard's crew"
+    assert "out:w3" not in ev, "Johan was never on Pieter's crew"
+    p.click("#menu"); p.click("#m-out"); p.wait_for_selector("#who option[value=leonard]", state="attached")
+    p.select_option("#who", "leonard"); p.fill("#pin", "654321"); p.click("#go"); p.wait_for_selector("[data-tab=office]")
+    p.click("[data-tab=office]"); p.wait_for_timeout(200); shot(p, "13-office-days")
+    m = p.inner_text("main")
+    assert "Pieter Supervisor's crew" in m and "Not on a crew" in m, m
+    p.click("[data-appr=c_u1]"); p.wait_for_timeout(200)
+    p.click("[data-ot=export]")
+    with p.expect_download() as dl: p.click("#e-pay")
+    pay = open(dl.value.path()).read(); print(pay)
+    assert "Sipho Dlamini" in pay and "Thandi" not in pay and ",approved," in pay and ",45," in pay, pay
+    with p.expect_download() as dl: p.click("#e-cost")
+    csv = open(dl.value.path()).read(); print(csv)
+    assert "Sipho Dlamini" in csv and "Pruning" in csv and "Pieter Supervisor's crew" in csv and "8001015009087" not in csv
+    assert ",2,bin,30.00,60.00,approved" in csv
+    sip = [l for l in csv.splitlines() if "Sipho" in l and l.split(",")[6]]
+    paidS = float([l for l in pay.splitlines() if "Sipho" in l][0].split(",")[6])
+    assert abs(sum(float(l.split(",")[6]) for l in sip) - paidS) < 0.011, (sip, paidS)
+    p.click("[data-ot=rates]"); p.wait_for_selector("#rt-add"); p.select_option("#rt-block", "C6"); p.fill("#rt-rate", "35"); p.click("#rt-add"); p.wait_for_timeout(300); shot(p, "13b-rates")
+    assert "R35.00" in p.inner_text("main")
+    p.click("[data-ot=access]"); p.wait_for_timeout(200); shot(p, "15-office-access")
+    p.select_option("[data-acc=u3]", "scanpoint"); p.wait_for_timeout(200)
+    assert p.evaluate("window.__fakeDB['orgs/dreem/staff/u3'].clock") == "scanpoint"
+    # SCAN POINT: only yard scans, no names shown
+    p.click("[data-tab=team]"); p.click("#menu"); p.click("#m-out"); p.wait_for_selector("#who option[value=brian]", state="attached")
+    p.select_option("#who", "brian"); p.fill("#pin", "111111"); p.click("#go"); p.wait_for_selector(".flash")
+    p.evaluate("window.__shift = 11*3600000"); p.evaluate("window.__tag('c3')"); p.wait_for_timeout(200); shot(p, "16-scanpoint")
+    assert "Scanned" in p.inner_text(".flash") and "Johan" not in p.inner_text("main"), p.inner_text("main")
+    p.evaluate("window.__tag('ffff')"); p.wait_for_timeout(200)
+    assert "not known" in p.inner_text(".flash")
+    assert kinds().count("att:w3") == 2, kinds()
+    assert not p.evaluate("Object.values(window.__fakeDB).filter(v => v.kind === 'att' && v.note === 'Scan point').some(v => v.loc)"), "scan point saves no location"
+    b.close()
+srv.terminate()
+print("ERRORS:", errors)
+print("UI test passed" if not errors else "UI test had errors")
