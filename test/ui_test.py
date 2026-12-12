@@ -5,9 +5,9 @@ srv = subprocess.Popen([sys.executable, "-m", "http.server", "8765"], cwd="/home
 time.sleep(1)
 O = "orgs/dreem/"
 seed = {
-  O+"staff/u1": {"name": "Pieter Supervisor", "role": "staff", "clock": "supervisor", "active": True},
+  O+"staff/u1": {"name": "Pieter Supervisor", "staffId": "pieter", "role": "staff", "clock": "supervisor", "clockAdd": True, "active": True},
   O+"staff/u2": {"name": "Leonard", "role": "owner", "active": True},
-  O+"staff/u3": {"name": "Brian", "role": "staff", "active": True},
+  O+"staff/u3": {"name": "Brian", "staffId": "brian", "role": "staff", "active": True}, O+"companies/dreemfruit": {"name": "dreemFRUIT"},
   O+"loginNames/pieter": {"name": "Pieter Supervisor"}, O+"loginNames/leonard": {"name": "Leonard"}, O+"loginNames/brian": {"name": "Brian"},
   O+"planFarms/df": {"name": "dreemFRUIT"},
   O+"planTeams/df_t1": {"farmId": "df", "id": "t1", "name": "Team 1", "active": True, "order": 1},
@@ -45,6 +45,14 @@ with sync_playwright() as pw:
     assert "Card ready" in p.inner_text(".sheet")
     p.click("#f-next"); p.wait_for_timeout(300)
     p.fill("#f-name", "Piet Later"); p.click("#f-ok"); p.wait_for_timeout(300)
+    # ID barcode: a photo of the smart ID card's barcode fills in the name and ID number (ZXing in headless Chromium)
+    p.click("#w-new"); p.wait_for_selector("#f-bc", state="attached")
+    p.set_input_files("#f-bc", "/home/claude/dreem-clock/test/id_smart.jpg"); p.wait_for_function("document.querySelector('#f-bcmsg') && !document.querySelector('#f-bcmsg').textContent.includes('Reading')", timeout=30000); p.wait_for_timeout(200); shot(p, "02c-id-barcode")
+    assert p.input_value("#f-name") == "Thandiwe Nomvula Zulu" and p.input_value("#f-id") == open("/home/claude/dreem-clock/test/id_smart_id.txt").read(), (p.input_value("#f-name"), p.input_value("#f-id"), p.inner_text(".sheet"))
+    assert "Born 1990-01-01" in p.inner_text(".sheet")
+    p.set_input_files("#f-bc", "/home/claude/dreem-clock/test/id_book.png"); p.wait_for_function("document.querySelector('#f-bcmsg').textContent.includes('ID book') || document.querySelector('#f-bcmsg').textContent.includes('Couldn')", timeout=30000)
+    assert p.input_value("#f-id") == "8001015009087" and "ID book" in p.inner_text(".sheet"), p.inner_text(".sheet")
+    p.click("#f-x"); p.wait_for_timeout(200)
     nomsa = p.evaluate("Object.entries(window.__fakeDB).find(([k,v]) => k.includes('/workers/') && v.name === 'Nomsa Khumalo')")
     assert nomsa and nomsa[1]["dob"] == "1980-01-01" and nomsa[1]["cardId"] == "ec99", nomsa
     p.click("[data-pf=nocard]"); p.wait_for_timeout(100); shot(p, "02b-workers")
@@ -129,8 +137,15 @@ with sync_playwright() as pw:
     assert abs(sum(float(l.split(",")[6]) for l in sip) - paidS) < 0.011, (sip, paidS)
     p.click("[data-ot=rates]"); p.wait_for_selector("#rt-add"); p.select_option("#rt-block", "C6"); p.fill("#rt-rate", "35"); p.click("#rt-add"); p.wait_for_timeout(300); shot(p, "13b-rates")
     assert "R35.00" in p.inner_text("main")
-    p.click("[data-ot=access]"); p.wait_for_timeout(200); shot(p, "15-office-access")
-    p.select_option("[data-acc=u3]", "scanpoint"); p.wait_for_timeout(200)
+    p.click("[data-ot=access]"); p.wait_for_selector("#a-new"); shot(p, "15-office-access")
+    # People & access: add a person in Clock (own login, same accounts as Chat), set ticks, make Brian the scan point
+    p.click("#a-new"); p.wait_for_selector("#sp-name"); p.fill("#sp-name", "Anna Smit"); p.fill("#sp-id", "Anna"); p.fill("#sp-pin", "222333"); p.select_option("#sp-clock", "supervisor"); p.check("#sp-add"); shot(p, "15b-add-person"); p.click("#sp-ok"); p.wait_for_timeout(300)
+    anna = p.evaluate("Object.entries(window.__fakeDB).find(([k,v]) => k.includes('/staff/') && v.staffId === 'anna')")
+    assert anna and anna[1]["clock"] == "supervisor" and anna[1]["clockAdd"] is True and anna[1]["createdIn"] == "clock" and anna[1]["companyIds"] == ["dreemfruit"], anna
+    assert p.evaluate("window.__fakeDB['orgs/dreem/loginNames/anna'].name") == "Anna Smit" and p.evaluate("!!window.__fakeUsers['anna@staff.dreem-chat.app']")
+    p.click("[data-staff=u1]"); p.wait_for_selector("#sp-add"); p.uncheck("#sp-add"); p.click("#sp-ok"); p.wait_for_timeout(200)
+    assert p.evaluate("window.__fakeDB['orgs/dreem/staff/u1'].clockAdd") is False
+    p.click("[data-staff=u3]"); p.wait_for_selector("#sp-clock"); p.select_option("#sp-clock", "scanpoint"); p.click("#sp-ok"); p.wait_for_timeout(200)
     assert p.evaluate("window.__fakeDB['orgs/dreem/staff/u3'].clock") == "scanpoint"
     # SCAN POINT: only yard scans, no names shown
     p.click("[data-tab=team]"); p.click("#menu"); p.click("#m-out"); p.wait_for_selector("#who option[value=brian]", state="attached")
@@ -141,6 +156,11 @@ with sync_playwright() as pw:
     assert "not known" in p.inner_text(".flash")
     assert kinds().count("att:w3") == 2, kinds()
     assert not p.evaluate("Object.values(window.__fakeDB).filter(v => v.kind === 'att' && v.note === 'Scan point').some(v => v.loc)"), "scan point saves no location"
+    # Pieter lost "Can add new workers": he can still give cards but not add people
+    p.click("#menu")
+    p.wait_for_selector("#who option[value=pieter]", state="attached"); p.select_option("#who", "pieter"); p.fill("#pin", "123456"); p.click("#go"); p.wait_for_selector("#scan")
+    p.click("[data-tab=people]"); p.wait_for_timeout(200); shot(p, "17-no-add")
+    assert not p.query_selector("#w-new") and "Can add new workers" in p.inner_text("main")
     b.close()
 srv.terminate()
 print("ERRORS:", errors)
