@@ -4,6 +4,7 @@ import { buildDay, nowStatus, teamNow, fmtMins, hhmm, parseSaId, csvLines, payro
 import { nfcSupported, nativeNfc, startScan, stopScan, scanning, beep, normSerial, openNfcSettings } from "./nfc.js";
 import { VERSION } from "./config.js";
 import { startGeo, stopGeo, scanLocation, mapLink } from "./geo.js";
+import { readIdBarcode } from "./idscan.js";
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -273,8 +274,8 @@ function posSheet(block = "", why = "") {
   let act = cur && cur.act !== TRAVEL ? cur.act : "", q = "";
   const blocks = S.farmBlocks(U.farmId);
   sheet(() => {
-    const list = S.state.acts.filter(a => !q || (a.label + " " + a.code + " " + (a.group || "")).toLowerCase().includes(q.toLowerCase()));
-    const top = recent.map(id => S.state.acts.find(a => a.id === id)).filter(Boolean);
+    const list = S.activeActs().filter(a => !q || (a.label + " " + a.code + " " + (a.group || "")).toLowerCase().includes(q.toLowerCase()));
+    const top = recent.map(id => S.activeActs().find(a => a.id === id)).filter(Boolean);
     const held = (U.pendingIn || []).map(p => wname(p.wid));
     return `<h3>${cur && cur.act !== TRAVEL ? "Move the crew" : "Where is your crew working?"}</h3>
     ${held.length ? `<p class="warn">Choose the block and activity first. Waiting to go on your crew: <b>${held.map(esc).join(", ")}</b></p>` : ""}
@@ -331,7 +332,7 @@ function workerSheet(wid) {
 function moveOneSheet(wid, fromAt = null) {
   let act = "";
   sheet(() => `<h3>${fromAt ? `Book ${esc(wname(wid))} from ${hhmm(fromAt)}` : `Move ${esc(wname(wid))}`}</h3><label>Block <select id="o-b"><option value="">Pick</option>${S.farmBlocks(U.farmId).map(b => `<option>${esc(b.code)}</option>`).join("")}</select></label>
-    <label>Activity <select id="o-a"><option value="">Pick</option>${S.state.acts.map(a => `<option value="${a.id}">${esc(a.label)}</option>`).join("")}</select></label>
+    <label>Activity <select id="o-a"><option value="">Pick</option>${S.activeActs().map(a => `<option value="${a.id}">${esc(a.label)}</option>`).join("")}</select></label>
     <button id="o-ok" class="big">${fromAt ? "Save" : `Move from ${nowHM()}`}</button><button id="o-x" class="ghost">Cancel</button>`, () => {
     $("#o-x").onclick = closeSheet;
     $("#o-ok").onclick = () => { const b = $("#o-b").value; act = $("#o-a").value; if (!b || !act) return toast("Pick block and activity.", false); S.addEvent({ kind: "move", farmId: U.farmId, date: U.date, workerId: wid, teamId: U.teamKey === YARD ? "" : U.teamKey, block: b, act, at: fromAt ? fromAt + 1 : atFor(), manual: !!fromAt, note: fromAt ? "Booked by " + (S.state.me?.name || "") : "" }); U.sheet = null; toast(`${wname(wid)} booked to ${b}.`); render(); };
@@ -381,7 +382,7 @@ function peopleHtml() {
   const l = S.state.workers.filter(w => (!q || (w.name + " " + w.no + " " + w.idNumber).toLowerCase().includes(q))
     && (peopleFilter === "all" ? w.active !== false : peopleFilter === "nocard" ? w.active !== false && !w.cardId : peopleFilter === "nophoto" ? w.active !== false && !w.hasIdPhoto : w.active === false));
   return `<div class="pad"><h2>Workers</h2>
-    <button id="w-new" class="big">＋ New worker (photo of ID)</button>
+    ${S.canAddWorkers() ? `<button id="w-new" class="big">＋ New worker (scan the ID)</button>` : `<p class="muted small">You can give workers their cards. Adding new workers needs the owner's "Can add new workers" tick.</p>`}
     <p class="muted small">${act.length} active · ${act.filter(w => !w.cardId).length} without a card · ${act.filter(w => !w.hasIdPhoto).length} without an ID photo</p>
     <input id="w-q" placeholder="Search name, number or ID" value="${esc(U.q)}">
     <div class="chips">${[["all", "Everyone"], ["nocard", "No card"], ["nophoto", "No ID photo"]].concat(S.isOffice() ? [["inactive", "Inactive"]] : []).map(([k, l]) => `<button class="chip ${peopleFilter === k ? "on" : ""}" data-pf="${k}">${l}</button>`).join("")}</div>
@@ -390,7 +391,7 @@ function peopleHtml() {
 function wirePeople() {
   $("#w-q").oninput = e => { U.q = e.target.value; const pos = e.target.selectionStart; render(); $("#w-q").focus(); $("#w-q").setSelectionRange(pos, pos); };
   document.querySelectorAll("[data-pf]").forEach(b => b.onclick = () => { peopleFilter = b.dataset.pf; render(); });
-  $("#w-new").onclick = () => workerForm({ farmId: U.farmId });
+  $("#w-new") && ($("#w-new").onclick = () => workerForm({ farmId: U.farmId }));
   // Office edits everything; a supervisor can give an existing worker a card.
   document.querySelectorAll("[data-ew]").forEach(b => b.onclick = () => { const w = S.worker(b.dataset.ew); if (S.isOffice()) workerForm({ ...w }); else cardSheet(w); });
 }
@@ -423,6 +424,8 @@ function workerForm(w = {}) {
   const teams = S.state.teams;
   sheet(() => `<h3>${f.id ? "Edit worker" : "New worker"}</h3>
     <label class="photo">${photo ? `<img src="${photo}" alt="ID">` : f.hasIdPhoto ? "📷 ID photo on file – tap to replace" : "📷 Take a photo of the ID book or card"}<input type="file" accept="image/*" capture="environment" id="f-ph" hidden></label>
+    <label class="photo scanid">🔎 Read the ID barcode – back of the smart ID card, or the barcode in the ID book<input type="file" accept="image/*" capture="environment" id="f-bc" hidden></label>
+    <p class="small muted" id="f-bcmsg">${f._bc ? esc(f._bc) : "Fills in the name and ID number. The barcode photo is not kept."}</p>
     <label>ID number <input id="f-id" inputmode="numeric" maxlength="13" value="${esc(f.idNumber || "")}"></label><p class="small" id="f-idok"></p>
     <label>Full name <input id="f-name" value="${esc(f.name || "")}" autocapitalize="words"></label>
     <label>Worker number <input id="f-no" value="${esc(f.no || "")}"></label>
@@ -438,6 +441,19 @@ function workerForm(w = {}) {
     const check = () => { const v = $("#f-id").value.replace(/\D/g, ""); if (!v) { $("#f-idok").textContent = ""; return null; } const p = parseSaId(v); $("#f-idok").className = "small " + (p.ok ? "ok" : "err"); $("#f-idok").textContent = p.ok ? `✔ Born ${p.dob} · ${p.sex === "M" ? "male" : "female"}${p.citizen ? "" : " · permanent resident"}` : p.why; return p; };
     check(); $("#f-id").oninput = check;
     $("#f-ph").onchange = async e => { const file = e.target.files[0]; if (!file) return; keep(); try { photo = await S.shrinkPhoto(file); } catch (er) { toast("Couldn't read that photo.", false); } render(); };
+    $("#f-bc").onchange = async e => {
+      const file = e.target.files[0]; if (!file) return; keep();
+      $("#f-bcmsg").textContent = "Reading the barcode…";
+      try {
+        const r = await readIdBarcode(file);
+        f.idNumber = r.idNumber;
+        if (r.names || r.surname) f.name = [r.names, r.surname].filter(Boolean).join(" ");
+        if (r.sex) f.sex = r.sex;
+        f._bc = r.kind === "smart" ? "✔ Read from the smart ID card. Check the name and ID number." : "✔ ID number read from the ID book. Type the name.";
+        beep(true);
+      } catch (er) { f._bc = er.message; beep(false); }
+      render();
+    };
     $("#f-x").onclick = () => { stopScan(); closeSheet(); };
     $("#f-card").onclick = () => { keep(); tapCardFor(f.name, serial => { f.cardId = serial; render(); }); };
     const save = async next => {
@@ -446,6 +462,7 @@ function workerForm(w = {}) {
       if (!f.id && !photo && !confirm("No ID photo yet. Save without it?")) return;
       try {
         stopScan();
+        delete f._bc;
         const id = await S.saveWorker({ ...f, dob: p?.ok ? p.dob : f.dob, sex: p?.ok ? p.sex : f.sex, farmId: f.farmId || U.farmId }, photo);
         if (f.cardId && f.cardId !== w.cardId) await S.linkCard(f.cardId, id);
         toast(`${f.name} saved${f.cardId ? " with a card" : " – give a card later"}.`);
@@ -542,7 +559,7 @@ function wireClose() {
 
 // ---------- office ----------
 function officeHtml() {
-  const tabs = [["days", "Days"], ["export", "Export"], ["rates", "Piece rates"], ["tags", "Block tags"], ["settings", "Settings"]].concat(S.isOwner() ? [["access", "Access"]] : []);
+  const tabs = [["days", "Days"], ["export", "Export"], ["rates", "Piece rates"], ["tags", "Block tags"], ["settings", "Settings"]].concat(S.isOwner() ? [["access", "People & access"]] : []);
   const t = U.officeTab;
   return `<div class="pad"><div class="chips">${tabs.map(([k, l]) => `<button class="chip ${t === k ? "on" : ""}" data-ot="${k}">${l}</button>`).join("")}</div>
     ${t === "days" ? officeDays() : t === "export" ? officeExport() : t === "rates" ? officeRates() : t === "tags" ? officeTags() : t === "settings" ? officeSettings() : officeAccess()}</div>`;
@@ -574,7 +591,7 @@ function officeRates() {
   return `<p>Rates per unit, with a start date. To change a rate, add a new one from the new date: old days keep the rate that applied then. A rate for a block beats one for an activity, which beats a general rate.</p>
     <label>Unit <select id="rt-unit">${S.settings().units.map(u => `<option>${esc(u)}</option>`).join("")}</select></label>
     <label>Block (optional) <select id="rt-block"><option value="">All blocks</option>${S.farmBlocks(U.farmId).map(b => `<option>${esc(b.code)}</option>`).join("")}</select></label>
-    <label>Activity (optional) <select id="rt-act"><option value="">All activities</option>${S.state.acts.map(a => `<option value="${a.id}">${esc(a.label)}</option>`).join("")}</select></label>
+    <label>Activity (optional) <select id="rt-act"><option value="">All activities</option>${S.activeActs().map(a => `<option value="${a.id}">${esc(a.label)}</option>`).join("")}</select></label>
     <label>Rate in rand per unit <input id="rt-rate" type="number" step="0.01" min="0" inputmode="decimal"></label>
     <label>Starts on <input id="rt-from" type="date" value="${S.today()}"></label>
     <button id="rt-add" class="big">Add rate</button>
@@ -594,10 +611,54 @@ function officeSettings() {
     <label>Piece work units, separated by commas <input id="s-units" value="${esc(s.units.join(", "))}"></label>
     <button id="s-save" class="big">Save settings</button><p class="muted small">Rules apply the same way every day, to every team.</p>`;
 }
+let staffQ = "", staffAll = false;
 function officeAccess() {
-  return `<p>Who may use dreem Clock. Supervisors scan at the yard and on their blocks; office approves days, manages workers and exports. Managers are always office.</p>
-    <p class="muted small"><b>Scan point:</b> a gate phone or office tablet that only records yard scans. It can't see names, hours or scans. Add it as a staff member in dreem Chat (e.g. "Office scan point"), sign it in once, then choose Scan point here.</p>
-    <div class="list">${S.state.staff.map(p => `<div class="row flat"><span>${esc(p.name)} <small>${esc(p.role || "")}</small></span>${["owner", "manager"].includes(p.role) ? `<small>Office</small>` : `<select data-acc="${p.id}"><option value="">No access</option><option value="supervisor" ${p.clock === "supervisor" ? "selected" : ""}>Supervisor</option><option value="office" ${p.clock === "office" ? "selected" : ""}>Office</option><option value="scanpoint" ${p.clock === "scanpoint" ? "selected" : ""}>Scan point</option></select>`}</div>`).join("")}</div>`;
+  const roleName = p => ["owner", "manager"].includes(p.role) ? "Office (" + p.role + ")" : ({ supervisor: "Supervisor", office: "Office", scanpoint: "Scan point" })[p.clock] || "No Clock access";
+  const list = S.state.staff.filter(p => (staffAll || p.active !== false) && (!staffQ || (p.name + " " + p.staffId).toLowerCase().includes(staffQ.toLowerCase())));
+  return `<p>Everyone who signs in to dreem Clock (the same accounts as dreem Chat: one staff ID and PIN for both). Only the owner changes this.</p>
+    <button id="a-new" class="big">＋ Add a person</button>
+    <input id="a-q" placeholder="Search name or staff ID" value="${esc(staffQ)}">
+    <label class="check"><input type="checkbox" id="a-all" ${staffAll ? "checked" : ""}> Show people who left</label>
+    <div class="list">${list.map(p => `<button class="row ${p.active === false ? "dim" : ""}" data-staff="${p.id}"><b>${esc(p.name)}</b><small>${esc(p.staffId || "")} · ${esc(roleName(p))}${p.clockAdd ? " · adds workers" : ""}${p.clockContract ? " · issues contracts" : ""}${p.active === false ? " · left" : ""}</small></button>`).join("") || `<p class="muted">Nobody here.</p>`}</div>
+    <p class="muted small"><b>Supervisor:</b> scans at the yard and on their blocks. <b>Office:</b> approves days, edits workers, exports. <b>Scan point:</b> a gate phone or office tablet that only records yard scans and can't see names or hours. Owner and managers are always office.</p>`;
+}
+function staffSheet(p) {
+  const isNew = !p, f = p ? { ...p } : { name: "", staffId: "", clock: "supervisor", clockAdd: false, clockContract: false };
+  const fixed = p && ["owner", "manager"].includes(p.role);
+  sheet(() => `<h3>${isNew ? "Add a person" : esc(f.name)}</h3>
+    ${isNew ? `<label>Full name <input id="sp-name" autocapitalize="words" value="${esc(f.name)}"></label>
+      <label>Staff ID (what they type to sign in) <input id="sp-id" autocapitalize="none" value="${esc(f.staffId)}" placeholder="e.g. pieter"></label>
+      <label>6-digit PIN <input id="sp-pin" inputmode="numeric" maxlength="6" placeholder="Give it to them in person"></label>`
+      : `<p class="muted small">Staff ID ${esc(f.staffId || "")}${f.createdIn === "clock" ? " · added in Clock" : ""}</p>`}
+    ${fixed ? `<p>${esc(f.role)}: always office in Clock.</p>` : `<label>Clock access <select id="sp-clock">${[["", "No Clock access"], ["supervisor", "Supervisor"], ["office", "Office"], ["scanpoint", "Scan point (gate phone or tablet)"]].map(([k, l]) => `<option value="${k}" ${(f.clock || "") === k ? "selected" : ""}>${l}</option>`).join("")}</select></label>`}
+    <label class="check"><input type="checkbox" id="sp-add" ${f.clockAdd ? "checked" : ""}> Can add new workers <small>(the office always can)</small></label>
+    <label class="check"><input type="checkbox" id="sp-con" ${f.clockContract ? "checked" : ""}> Can issue contracts</label>
+    <div class="btns"><button id="sp-ok" class="big">${isNew ? "Add" : "Save"}</button></div>
+    ${!isNew && f.id !== S.state.user.uid ? `<div class="btns"><button id="sp-pin2" class="ghost">New PIN</button><button id="sp-act" class="ghost">${f.active === false ? "Bring back" : "Has left (switch off sign-in)"}</button></div>` : ""}
+    <button id="sp-x" class="ghost">Cancel</button>`, () => {
+    $("#sp-x").onclick = closeSheet;
+    $("#sp-ok").onclick = async () => {
+      const ticks = { clockAdd: $("#sp-add").checked, clockContract: $("#sp-con").checked };
+      const clock = $("#sp-clock") ? $("#sp-clock").value : f.clock;
+      try {
+        if (isNew) {
+          const comps = (await S.companies()).map(c => c.id);
+          await S.addStaff({ name: $("#sp-name").value, staffId: $("#sp-id").value, pin: $("#sp-pin").value, clock, ...ticks, companyIds: comps });
+          toast(`${$("#sp-name").value.trim()} added. They sign in with staff ID and PIN.`);
+        } else { await S.updateStaff(f.id, { ...(fixed ? {} : { clock: clock || null }), ...ticks }); toast("Saved."); }
+        closeSheet();
+      } catch (e) { toast(e.message, false); }
+    };
+    $("#sp-pin2") && ($("#sp-pin2").onclick = async () => {
+      const pin = prompt(`New 6-digit PIN for ${f.name}:`); if (!pin) return;
+      try { await S.resetPin(f.id, pin.trim()); toast("PIN changed. Give it to them in person."); } catch (e) { toast(e.message, false); }
+    });
+    $("#sp-act") && ($("#sp-act").onclick = async () => {
+      const off = f.active !== false;
+      if (off && !confirm(`${f.name} can no longer sign in to Clock or Chat. Their records stay. Go ahead?`)) return;
+      try { await S.updateStaff(f.id, { active: !off }); toast(off ? "Sign-in switched off." : "Welcome back."); closeSheet(); } catch (e) { toast(e.message, false); }
+    });
+  });
 }
 function wireOffice() {
   document.querySelectorAll("[data-ot]").forEach(b => b.onclick = () => { U.officeTab = b.dataset.ot; stopScan(); render(); });
@@ -617,7 +678,10 @@ function wireOffice() {
   });
   $("#rt-add") && ($("#rt-add").onclick = async () => { try { await S.saveRate({ unit: $("#rt-unit").value, block: $("#rt-block").value, act: $("#rt-act").value, rate: $("#rt-rate").value, from: $("#rt-from").value }); toast("Rate added."); } catch (e) { toast(e.message, false); } });
   document.querySelectorAll("[data-endrate]").forEach(b => b.onclick = () => { if (confirm("End this rate? Days already worked keep it; new counts won't use it.")) S.endRate(b.dataset.endrate); });
-  document.querySelectorAll("[data-acc]").forEach(s => s.onchange = () => { S.setStaffClock(s.dataset.acc, s.value).then(() => toast("Saved."), e => toast(e.message, false)); });
+  $("#a-new") && ($("#a-new").onclick = () => staffSheet(null));
+  $("#a-q") && ($("#a-q").oninput = e => { staffQ = e.target.value; const pos = e.target.selectionStart; render(); $("#a-q").focus(); $("#a-q").setSelectionRange(pos, pos); });
+  $("#a-all") && ($("#a-all").onchange = e => { staffAll = e.target.checked; render(); });
+  document.querySelectorAll("[data-staff]").forEach(b => b.onclick = () => staffSheet(S.state.staff.find(p => p.id === b.dataset.staff)));
 }
 function tagSheet(serial) {
   const cur = S.state.tags[serial];
@@ -683,7 +747,7 @@ function renderScanPoint() {
       <p class="muted">Morning, lunch and home time. The first tap clocks you in, the next tap clocks you out.</p>
       ${nativeNfc() ? "" : `<button id="scan" class="big ${scanning() ? "live" : ""}">${scanning() ? "📶 Ready – tap cards" : nfc ? "📶 Start scanning cards" : "📶 NFC not available on this device"}</button>`}
       <p class="small">${today.length} ${today.length === 1 ? "scan" : "scans"} on this scan point today</p></div></main>`;
-  $("#menu").onclick = () => { if (confirm("Sign this scan point out?")) S.signOutNow(); };
+  $("#menu").onclick = () => { if (confirm("Sign this scan point out?")) { clearTimeout(SP.t); SP.flash = null; stopScan(); S.signOutNow(); } };
   $("#scan") && ($("#scan").onclick = toggleScanPoint);
   if (nativeNfc() && !scanning() && !U.nfcTried) { U.nfcTried = true; toggleScanPoint(); }
 }
@@ -694,7 +758,7 @@ async function toggleScanPoint() {
 }
 function spFlash(text, ok = true) {
   beep(ok); SP.flash = { text, ok }; renderScanPoint();
-  clearTimeout(SP.t); SP.t = setTimeout(() => { SP.flash = null; renderScanPoint(); }, ok ? 2500 : 4000);
+  clearTimeout(SP.t); SP.t = setTimeout(() => { SP.flash = null; if (S.state.user && S.isScanPoint()) renderScanPoint(); }, ok ? 2500 : 4000);
 }
 function onScanPointTag(serial) {
   serial = normSerial(serial);

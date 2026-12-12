@@ -11,4 +11,6 @@ export const firebaseConfig = {
 export const STAFF_EMAIL_DOMAIN = "staff.dreem-chat.app";
 // Account (customer) this build signs in to. Later: chosen by business code or link at sign-in.
 export const ORG_ID = "dreem";
-export const VERSION = "v6 (yard and block scans)";
+// The shared account server (also used by dreem Chat): PIN resets and other account jobs.
+export const API_URL = "https://api-996759068285.africa-south1.run.app";
+export const VERSION = "v7 (people and access)";

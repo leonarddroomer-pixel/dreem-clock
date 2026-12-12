@@ -11,10 +11,12 @@
 //   clockRates/{id}     {unit, block, act, rate (R per unit), from "YYYY-MM-DD", active} – piece rates with start dates
 // Shared with the Planner: planFarms, planTeams, planBlocks, jobTypes (activities = the clocking activity codes).
 // Who may use Clock: staff.clock = "supervisor" | "office" | "scanpoint"; the owner and managers count as office.
+// Extra ticks the owner sets per person: staff.clockAdd (may add new workers), staff.clockContract (may issue contracts).
+// The office can always add workers. Staff accounts are shared with dreem Chat (one account, one sign-in).
 // A scan point (gate phone or tablet) can only record yard scans: it never reads names, hours or scans.
-import { firebaseConfig, STAFF_EMAIL_DOMAIN, ORG_ID } from "./config.js";
-import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
-import { getAuth, connectAuthEmulator, signInWithEmailAndPassword, signOut, onAuthStateChanged, setPersistence, browserLocalPersistence } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
+import { firebaseConfig, STAFF_EMAIL_DOMAIN, ORG_ID, API_URL } from "./config.js";
+import { initializeApp, deleteApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
+import { getAuth, connectAuthEmulator, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, setPersistence, browserLocalPersistence } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import {
   initializeFirestore, connectFirestoreEmulator, persistentLocalCache, persistentMultipleTabManager, doc, getDoc, setDoc, updateDoc, collection,
   query, where, onSnapshot, serverTimestamp, getDocs, writeBatch
@@ -40,6 +42,8 @@ export const DEFAULT_SETTINGS = { gps: true, farMax: 100, travelMax: 30, dayMax:
 export const settings = () => ({ ...DEFAULT_SETTINGS, ...state.settings });
 export const role = () => ["owner", "manager"].includes(state.me?.role) ? "office" : (state.me?.clock || "");
 export const isOffice = () => role() === "office";
+export const canAddWorkers = () => isOffice() || (role() === "supervisor" && state.me?.clockAdd === true);
+export const canIssueContracts = () => isOwner() || (!!role() && role() !== "scanpoint" && state.me?.clockContract === true);
 export const isOwner = () => state.me?.role === "owner";
 export const isScanPoint = () => role() === "scanpoint";
 export const canClock = () => !!role();
@@ -62,11 +66,6 @@ export function watchAuth(cb) {
     try { s = await getDoc(ref("staff", user.uid)); } catch (e) { return cb({ error: e }); }
     if (!s.exists() || s.data().active === false) { await signOut(auth); return cb({ error: new Error("This account is not active.") }); }
     state.me = { uid: user.uid, ...s.data() };
-    // 12 Dec 2026: Clock is its own product. orgs/{org}.modules.clock === false switches it off for the account
-    // (a missing switch counts as on; offline counts as on). The owner always gets in.
-    let mods = {}; try { mods = (await getDoc(doc(db, "orgs", ORG_ID))).data()?.modules || {}; } catch (e) { /* offline */ }
-    state.modules = mods;
-    if (mods.clock === false && state.me.role !== "owner") { await signOut(auth); return cb({ error: new Error("dreem Clock is not switched on for this account. Ask the owner.") }); }
     if (canClock()) startAll();
     cb(state.me);
   });
@@ -89,7 +88,7 @@ function startAll() {
   sub(col("clockTags"), s => { state.tags = {}; s.docs.forEach(d => state.tags[d.id] = d.data()); }, 128);
   sub(ref("meta", "clock"), s => state.settings = s.exists() ? s.data() : {}, 256);
   sub(col("clockRates"), s => state.rates = rows(s).sort((a, b) => String(a.unit).localeCompare(String(b.unit)) || String(b.from).localeCompare(String(a.from))), 1024);
-  if (isOwner()) sub(col("staff"), s => state.staff = rows(s).filter(p => p.active !== false).sort((a, b) => a.name.localeCompare(b.name)), 512);
+  if (isOwner()) sub(col("staff"), s => state.staff = rows(s).sort((a, b) => a.name.localeCompare(b.name)), 512);
 }
 
 // ---------- lookups ----------
@@ -109,11 +108,14 @@ export const teamName = key => {
 };
 export const actName = id => id === "travel" ? "Travel" : (state.acts.find(a => a.id === id)?.label || id || "");
 export const actCode = id => id === "travel" ? "TRAVEL" : (state.acts.find(a => a.id === id)?.code || id || "");
-export const farmBlocks = farmId => state.blocks[farmId] || [];
+// Blocks and activities come from Farm Master Data (nightly read-only copy); removed or retired ones stay for old days
+// (names and costing) but are not offered for new scans.
+export const farmBlocks = (farmId, all = false) => (state.blocks[farmId] || []).filter(b => all || b.active !== false);
+export const activeActs = () => state.acts.filter(a => a.active !== false);
 // Block outlines for the location check: planBlocks.shape, copied read-only from Farm Master Data › Map Features.
 export function blockShapes(farmId) {
   const out = {};
-  farmBlocks(farmId).forEach(b => {
+  farmBlocks(farmId, true).forEach(b => {
     let sh = b.shape; try { if (typeof sh === "string") sh = JSON.parse(sh); } catch (e) { sh = null; }
     if (Array.isArray(sh) && sh.length >= 3) out[b.code] = sh.map(p => Array.isArray(p) ? p : [p.lat, p.lng]);
   });
@@ -218,6 +220,48 @@ export function saveRate(r) {
 export const endRate = id => setDoc(ref("clockRates", id), { active: false, endedAt: serverTimestamp(), endedBy: state.user.uid }, { merge: true });
 export const saveSettings = s => setDoc(ref("meta", "clock"), { ...s, updatedAt: serverTimestamp(), updatedBy: state.user.uid }, { merge: true });
 export const setStaffClock = (uid, clock) => updateDoc(ref("staff", uid), { clock: clock || null });
+
+// ---------- people and access (owner only; the same staff accounts as dreem Chat) ----------
+const STAFF_ID = s => String(s || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+export async function companies() { const s = await getDocs(col("companies")); return s.docs.map(d => ({ id: d.id, ...d.data() })); }
+// A new person who signs in with a staff ID and a 6-digit PIN. A second app instance makes the login without signing the owner out.
+export async function addStaff({ name, staffId, pin, clock = "", clockAdd = false, clockContract = false, companyIds = [] }) {
+  if (!isOwner()) throw new Error("Only the owner can add people.");
+  staffId = STAFF_ID(staffId); name = String(name || "").trim();
+  if (!name || !staffId || !/^\d{6}$/.test(pin)) throw new Error("Name, staff ID and a 6-digit PIN are needed.");
+  if (state.staff.some(p => p.staffId === staffId)) throw new Error(`Staff ID "${staffId}" is already used.`);
+  const tmp = initializeApp(firebaseConfig, "tmp-" + Date.now());
+  let uid;
+  try {
+    const tmpAuth = getAuth(tmp);
+    if (EMU) connectAuthEmulator(tmpAuth, "http://127.0.0.1:9099", { disableWarnings: true });
+    uid = (await createUserWithEmailAndPassword(tmpAuth, emailFor(staffId), pin)).user.uid;
+  } catch (e) { throw new Error(/email-already-in-use/.test(e.code || e.message) ? `Staff ID "${staffId}" already has a login.` : e.message); }
+  finally { await deleteApp(tmp).catch(() => {}); }
+  const b = writeBatch(db);
+  b.set(ref("staff", uid), { name, staffId, role: "member", canCreateGroups: false, active: true, companyIds, siteId: null,
+    clock: clock || null, clockAdd: !!clockAdd, clockContract: !!clockContract, createdAt: serverTimestamp(), createdIn: "clock" });
+  b.set(ref("loginNames", staffId), { name, active: true });
+  await b.commit();
+  return uid;
+}
+// Change a person's Clock access, ticks, name or active state. Deactivating also hides them from the sign-in list.
+export async function updateStaff(uid, patch) {
+  if (!isOwner()) throw new Error("Only the owner can change people.");
+  const b = writeBatch(db), p = state.staff.find(x => x.id === uid);
+  b.update(ref("staff", uid), patch);
+  if (p && ("active" in patch || "name" in patch)) b.set(ref("loginNames", p.staffId), { name: patch.name ?? p.name, active: patch.active ?? p.active !== false }, { merge: true });
+  if (patch.active === false) b.delete(ref("locations", uid));
+  await b.commit();
+}
+// New PIN for someone who forgot theirs: done by the shared account server (only it may change a login).
+export async function resetPin(uid, pin) {
+  if (!/^\d{6}$/.test(pin)) throw new Error("A PIN has 6 digits.");
+  const token = await state.user.getIdToken();
+  const r = await fetch(API_URL, { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token }, body: JSON.stringify({ action: "resetPin", orgId: ORG_ID, uid, pin: String(pin) }) });
+  const j = await r.json().catch(() => ({ ok: false, error: "Server error " + r.status }));
+  if (!j.ok) throw new Error(j.error || "Server error");
+}
 
 // Shrink a photo of an ID so it fits in one record (about 150–250 KB).
 export async function shrinkPhoto(file, max = 1400) {
