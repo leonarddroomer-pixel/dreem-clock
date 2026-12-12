@@ -60,3 +60,9 @@ button.live { background: var(--blue); border-color: var(--blue); animation: pul
 .seg button.on.cmode { background: var(--blue); }
 .unitbar { margin-top: 8px; } .cnt { color: var(--blue); font-weight: 600; } .list.dim { opacity: .6; }
 .cardbox { border: 1px dashed var(--line); border-radius: 10px; padding: 10px; margin: 6px 0 10px; display: flex; flex-direction: column; gap: 8px; }
+/* v6: yard mode and the scan point */
+.seg button.on.ymode { background: #b9651f; }
+.pos.yard { background: #fdf0e3; border-color: #efc9a3; font-weight: 400; font-size: 15px; }
+.kiosk { padding-top: 40px; }
+.flash { font-size: 30px; font-weight: 700; padding: 48px 16px; border-radius: 18px; margin: 12px 0 20px; background: var(--g2); color: var(--g); border: 2px solid #c7dfd0; }
+.flash.ok { background: var(--g); color: #fff; } .flash.bad { background: var(--bad); color: #fff; border-color: var(--bad); }

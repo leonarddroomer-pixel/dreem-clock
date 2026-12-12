@@ -4,6 +4,8 @@
     function clockActive() { return request.auth != null && exists(/databases/$(db)/documents/orgs/$(orgId)/staff/$(request.auth.uid)) && clockMe().active == true; }
     function clockOffice() { return clockActive() && (clockMe().role in ['owner', 'manager'] || clockMe().get('clock', '') == 'office'); }
     function clockUser() { return clockOffice() || (clockActive() && clockMe().get('clock', '') == 'supervisor'); }
+    // v6: a scan point (gate phone / office tablet) may only write yard scans and read the card list.
+    function clockScan() { return clockActive() && clockMe().get('clock', '') == 'scanpoint'; }
 
     match /workers/{id} {
       allow read: if clockUser();
@@ -19,14 +21,14 @@
       allow update: if clockOffice();
       allow delete: if false;
     }
-    match /clockCards/{serial} { allow read, write: if clockUser(); }
+    match /clockCards/{serial} { allow read: if clockUser() || clockScan(); allow write: if clockUser(); }
     match /clockTags/{serial} { allow read: if clockUser(); allow write: if clockOffice(); }
     // Scans are written once and never changed or deleted: the audit trail. Mistakes are undone with a "void" scan.
     match /clockEvents/{id} {
       allow read: if clockUser();
-      allow create: if clockUser()
+      allow create: if (clockUser() || (clockScan() && request.resource.data.kind == 'att'))
         && request.resource.data.by == request.auth.uid
-        && request.resource.data.kind in ['in', 'out', 'team', 'move', 'void', 'gapok', 'piece']
+        && request.resource.data.kind in ['att', 'in', 'out', 'team', 'move', 'void', 'gapok', 'piece']
         && request.resource.data.farmId is string && request.resource.data.date is string && request.resource.data.date.size() == 10
         && request.resource.data.at is int
         && (request.resource.data.kind != 'piece' || (request.resource.data.qty is int && request.resource.data.qty >= 1 && request.resource.data.qty <= 500 && request.resource.data.unit is string));
@@ -45,4 +47,5 @@
     match /clockRates/{id} { allow read: if clockUser(); allow create, update: if clockOffice(); allow delete: if false; }
     // ALSO: add  || clockUser()  to the READ rule of planFarms, planTeams, planBlocks and jobTypes,
     // so supervisors without Planner rights can see blocks, teams and activities.
+    // v6: planFarms read also gets  || clockScan()  (the scan point needs the farm id; farm names only).
     // ===== end dreem Clock =====

@@ -1,7 +1,7 @@
 // Service worker: keeps the app and the Firebase SDK on the phone, so dreem Clock opens in the orchard with no signal.
-const CACHE = "dreem-clock-v5";
+const CACHE = "dreem-clock-v6";
 const SDK = "https://www.gstatic.com/firebasejs/11.0.2/";
-const SHELL = ["./", "index.html", "app.css", "js/ui.js", "js/store.js", "js/day.js", "js/nfc.js", "js/config.js", "manifest.json", "icon.svg", "icon-192.png", "icon-512.png",
+const SHELL = ["./", "index.html", "app.css", "js/ui.js", "js/store.js", "js/day.js", "js/nfc.js", "js/geo.js", "js/config.js", "manifest.json", "icon.svg", "icon-192.png", "icon-512.png",
   SDK + "firebase-app.js", SDK + "firebase-auth.js", SDK + "firebase-firestore.js"];
 self.addEventListener("install", e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: "reload" })))).then(() => self.skipWaiting())));
 self.addEventListener("activate", e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())));
