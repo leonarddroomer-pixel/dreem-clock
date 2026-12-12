@@ -6,10 +6,12 @@
     function clockUser() { return clockOffice() || (clockActive() && clockMe().get('clock', '') == 'supervisor'); }
     // v6: a scan point (gate phone / office tablet) may only write yard scans and read the card list.
     function clockScan() { return clockActive() && clockMe().get('clock', '') == 'scanpoint'; }
+    function clockAdd() { return clockOffice() || (clockUser() && clockMe().get('clockAdd', false) == true); }
 
     match /workers/{id} {
       allow read: if clockUser();
-      allow create: if clockUser() && request.resource.data.createdBy == request.auth.uid && request.resource.data.name is string;
+      // v7: only the office, or a supervisor with the owner's "Can add new workers" tick (staff.clockAdd), adds workers.
+      allow create: if clockAdd() && request.resource.data.createdBy == request.auth.uid && request.resource.data.name is string;
       // Office edits anything; a supervisor may only give a worker a card.
       allow update: if clockOffice() || (clockUser() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['cardId']));
       allow delete: if false;
@@ -17,7 +19,7 @@
     // ID photos: only the office reads them (POPIA). Supervisors may add one with a new worker.
     match /workerFiles/{id} {
       allow read: if clockOffice();
-      allow create: if clockUser() && request.resource.data.by == request.auth.uid;
+      allow create: if clockAdd() && request.resource.data.by == request.auth.uid;
       allow update: if clockOffice();
       allow delete: if false;
     }

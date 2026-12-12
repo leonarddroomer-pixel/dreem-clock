@@ -66,3 +66,5 @@ button.live { background: var(--blue); border-color: var(--blue); animation: pul
 .kiosk { padding-top: 40px; }
 .flash { font-size: 30px; font-weight: 700; padding: 48px 16px; border-radius: 18px; margin: 12px 0 20px; background: var(--g2); color: var(--g); border: 2px solid #c7dfd0; }
 .flash.ok { background: var(--g); color: #fff; } .flash.bad { background: var(--bad); color: #fff; border-color: var(--bad); }
+/* v7: ID barcode button */
+.photo.scanid { min-height: 0; padding: 12px; font-size: 15px; background: var(--g2); }
