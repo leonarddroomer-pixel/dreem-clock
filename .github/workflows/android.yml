@@ -35,8 +35,8 @@ jobs:
           mkdir -p $J
           cp native/MainActivity.java native/ClockNfcPlugin.java $J/
           M=android/app/src/main/AndroidManifest.xml
-          sed -i 's#<application#<uses-permission android:name="android.permission.NFC" />\n    <uses-feature android:name="android.hardware.nfc" android:required="false" />\n\n    <application#' $M
-          grep -n "NFC\|nfc" $M
+          sed -i 's#<application#<uses-permission android:name="android.permission.NFC" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n    <uses-feature android:name="android.hardware.location.gps" android:required="false" />\n    <uses-feature android:name="android.hardware.nfc" android:required="false" />\n\n    <application#' $M
+          grep -n "NFC\|nfc\|LOCATION" $M
       - name: dreem Clock icons
         run: |
           pip install --quiet --break-system-packages pillow
