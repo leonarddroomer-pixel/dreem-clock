@@ -62,6 +62,11 @@ export function watchAuth(cb) {
     try { s = await getDoc(ref("staff", user.uid)); } catch (e) { return cb({ error: e }); }
     if (!s.exists() || s.data().active === false) { await signOut(auth); return cb({ error: new Error("This account is not active.") }); }
     state.me = { uid: user.uid, ...s.data() };
+    // 12 Dec 2026: Clock is its own product. orgs/{org}.modules.clock === false switches it off for the account
+    // (a missing switch counts as on; offline counts as on). The owner always gets in.
+    let mods = {}; try { mods = (await getDoc(doc(db, "orgs", ORG_ID))).data()?.modules || {}; } catch (e) { /* offline */ }
+    state.modules = mods;
+    if (mods.clock === false && state.me.role !== "owner") { await signOut(auth); return cb({ error: new Error("dreem Clock is not switched on for this account. Ask the owner.") }); }
     if (canClock()) startAll();
     cb(state.me);
   });
