@@ -4,13 +4,14 @@
 //   workerFiles/{id}    {idPhoto (data URL)}  – office only (POPIA: ID copies are personal information)
 //   clockCards/{serial} {workerId, active}     – a worker's NFC card or wristband
 //   clockTags/{serial}  {farmId, block}        – the fixed NFC tag at a block entrance
-//   clockEvents/{id}    {kind in|out|team|move|void|gapok|piece (+ unit, qty), farmId, date, at, workerId, teamId, block, act, ref, note, manual, by, byName, srv}
+//   clockEvents/{id}    {kind att|in|out|team|move|void|piece (+ unit, qty), loc {lat, lng, acc m} when GPS is on, farmId, date, at, workerId, teamId, block, act, ref, note, manual, by, byName, srv}
 //                       written once, never changed or deleted (the audit trail)
 //   clockDays/{farm}_{date}_{team} {roll {workerId: present|absent|late|sick|leave}, rollAt, rollBy, status open|closed|approved, …}
-//   meta/clock          {gapRule, gapMax, dayMax, minWage (R/h), units ["bin","bag","crate"]}
+//   meta/clock          {travelMax (min), dayMax, minWage (R/h), units ["bin","bag","crate"]}
 //   clockRates/{id}     {unit, block, act, rate (R per unit), from "YYYY-MM-DD", active} – piece rates with start dates
 // Shared with the Planner: planFarms, planTeams, planBlocks, jobTypes (activities = the clocking activity codes).
-// Who may use Clock: staff.clock = "supervisor" | "office"; the owner and managers count as office.
+// Who may use Clock: staff.clock = "supervisor" | "office" | "scanpoint"; the owner and managers count as office.
+// A scan point (gate phone or tablet) can only record yard scans: it never reads names, hours or scans.
 import { firebaseConfig, STAFF_EMAIL_DOMAIN, ORG_ID } from "./config.js";
 import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
 import { getAuth, connectAuthEmulator, signInWithEmailAndPassword, signOut, onAuthStateChanged, setPersistence, browserLocalPersistence } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
@@ -35,11 +36,12 @@ export const onChange = fn => (listeners.add(fn), () => listeners.delete(fn));
 const emit = w => listeners.forEach(fn => fn(w));
 
 // Minimum wage: R30.23 an hour from 1 March 2026 (national minimum wage, farm workers included). Office can change it.
-export const DEFAULT_SETTINGS = { gapRule: "travel", gapMax: 45, dayMax: 12, minWage: 30.23, units: ["bin", "bag", "crate"] };
+export const DEFAULT_SETTINGS = { gps: true, farMax: 100, travelMax: 30, dayMax: 12, minWage: 30.23, units: ["bin", "bag", "crate"] };
 export const settings = () => ({ ...DEFAULT_SETTINGS, ...state.settings });
 export const role = () => ["owner", "manager"].includes(state.me?.role) ? "office" : (state.me?.clock || "");
 export const isOffice = () => role() === "office";
 export const isOwner = () => state.me?.role === "owner";
+export const isScanPoint = () => role() === "scanpoint";
 export const canClock = () => !!role();
 export const today = (d = new Date()) => d.toLocaleDateString("en-CA");
 
@@ -69,9 +71,11 @@ const rows = s => s.docs.map(d => ({ id: d.id, ...d.data() }));
 function sub(q, fn, bit) {
   subs.push(onSnapshot(q, s => { fn(s); state.ready |= bit; emit(bit); }, e => { console.warn("watch", bit, e.code); state.ready |= bit; emit(bit); }));
 }
+export const READY_ALL = 1535, READY_SCANPOINT = 67;
 function startAll() {
   sub(ref("staff", state.user.uid), s => { if (s.exists()) state.me = { uid: state.user.uid, ...s.data() }; }, 1);
   sub(col("planFarms"), s => state.farms = rows(s).sort((a, b) => a.name.localeCompare(b.name)), 2);
+  if (isScanPoint()) { sub(col("clockCards"), s => { state.cards = {}; s.docs.forEach(d => { if (d.data().active !== false) state.cards[d.id] = d.data().workerId; }); }, 64); return; }
   sub(col("planTeams"), s => state.teams = rows(s).filter(t => t.active !== false).sort((a, b) => (a.order ?? 99) - (b.order ?? 99)), 4);
   sub(col("jobTypes"), s => state.acts = rows(s).sort((a, b) => String(a.label).localeCompare(String(b.label))), 8);
   sub(col("planBlocks"), s => { state.blocks = {}; s.docs.forEach(d => { const b = d.data(); (state.blocks[b.farmId] ||= []).push(b); }); Object.values(state.blocks).forEach(l => l.sort((a, b) => (a.order ?? 999) - (b.order ?? 999) || String(a.code).localeCompare(String(b.code)))); }, 16);
@@ -94,12 +98,22 @@ export const myCrew = () => crewKey(state.user.uid);
 export function noteCrews(events) { (events || []).forEach(e => { if (e.teamId?.startsWith("c_") && e.by === e.teamId.slice(2) && e.byName) state.crewNames[e.teamId] = e.byName; }); }
 export const teamName = key => {
   if (!key) return "";
+  if (key === "yard") return "Not on a crew";
   if (key.startsWith("c_")) { const n = key === myCrew() ? state.me?.name : state.crewNames[key] || state.staff.find(p => "c_" + p.id === key)?.name; return n ? `${n}'s crew` : "another crew"; }
   const t = state.teams.find(x => teamKey(x) === key); return t ? t.name : key;
 };
 export const actName = id => id === "travel" ? "Travel" : (state.acts.find(a => a.id === id)?.label || id || "");
 export const actCode = id => id === "travel" ? "TRAVEL" : (state.acts.find(a => a.id === id)?.code || id || "");
 export const farmBlocks = farmId => state.blocks[farmId] || [];
+// Block outlines for the location check: planBlocks.shape, copied read-only from Farm Master Data › Map Features.
+export function blockShapes(farmId) {
+  const out = {};
+  farmBlocks(farmId).forEach(b => {
+    let sh = b.shape; try { if (typeof sh === "string") sh = JSON.parse(sh); } catch (e) { sh = null; }
+    if (Array.isArray(sh) && sh.length >= 3) out[b.code] = sh.map(p => Array.isArray(p) ? p : [p.lat, p.lng]);
+  });
+  return out;
+}
 export const rosterOf = key => state.workers.filter(w => w.active !== false && w.teamId === key);
 
 // ---------- the day: events + team-day records for one farm and date ----------
@@ -113,6 +127,9 @@ export function watchDay(farmId, date, cb) {
   return () => { u1(); u2(); };
 }
 
+// Where the phone is (set by the screens when the office has "gps" on). Saved with every scan except undo.
+let locator = () => null;
+export const setLocator = fn => { locator = fn || (() => null); };
 // Write one scan. Never awaits the server: offline it is queued and syncs later.
 export function addEvent(e) {
   const r = doc(col("clockEvents"));
@@ -120,7 +137,7 @@ export function addEvent(e) {
   const data = {
     kind: e.kind, farmId: e.farmId, date: e.date || today(new Date(at)), at,
     workerId: e.workerId || "", teamId: e.teamId || "", block: e.block || "", act: e.act || "", ref: e.ref || "",
-    note: String(e.note || "").slice(0, 300), manual: !!e.manual,
+    note: String(e.note || "").slice(0, 300), manual: !!e.manual, ...(e.kind !== "void" && locator() ? { loc: locator() } : {}),
     ...(e.kind === "piece" ? { unit: String(e.unit || "bin").slice(0, 20), qty: Math.max(1, Math.min(500, Math.round(Number(e.qty) || 1))) } : {}), by: state.user.uid, byName: state.me?.name || "", srv: serverTimestamp()
   };
   setDoc(r, data).catch(err => console.warn("event", err.code));
