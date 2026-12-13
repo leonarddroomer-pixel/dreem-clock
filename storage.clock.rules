@@ -1,0 +1,17 @@
+    // ===== dreem Clock worker files (v8.1, 13 Dec 2026): inside match /b/{bucket}/o of the dreem Chat storage rules =====
+    // ID copies, signed contracts and certificates per worker. Only the office reads them (POPIA). A supervisor with the
+    // owner's "Can add new workers" tick may add an ID photo. Files are never changed or deleted (documents are hidden instead).
+    function clockStaff(orgId) { return firestore.get(/databases/(default)/documents/orgs/$(orgId)/staff/$(request.auth.uid)).data; }
+    function clockOn(orgId) { return request.auth != null && firestore.exists(/databases/(default)/documents/orgs/$(orgId)/staff/$(request.auth.uid)) && clockStaff(orgId).active == true; }
+    function clockOfficeS(orgId) { return clockOn(orgId) && (clockStaff(orgId).role in ['owner', 'manager'] || clockStaff(orgId).get('clock', '') == 'office'); }
+    function clockAddS(orgId) { return clockOfficeS(orgId) || (clockOn(orgId) && clockStaff(orgId).get('clock', '') == 'supervisor' && clockStaff(orgId).get('clockAdd', false) == true); }
+    match /orgs/{orgId}/workers/{workerId}/{file} {
+      allow read: if clockOfficeS(orgId);
+      // Office: photos or PDFs up to 20 MB. Supervisor with the tick: only an ID photo (the app shrinks it to under 1 MB).
+      allow create: if (clockOfficeS(orgId) && request.resource.size < 20 * 1024 * 1024
+            && request.resource.contentType.matches('image/(jpeg|png|webp)|application/pdf'))
+        || (clockAddS(orgId) && file.matches('id-.*') && request.resource.size < 3 * 1024 * 1024
+            && request.resource.contentType.matches('image/(jpeg|png|webp)'));
+      allow update, delete: if false;
+    }
+    // ===== end dreem Clock =====

@@ -8,20 +8,70 @@
     function clockScan() { return clockActive() && clockMe().get('clock', '') == 'scanpoint'; }
     function clockAdd() { return clockOffice() || (clockUser() && clockMe().get('clockAdd', false) == true); }
 
+    // v8.1: who wrote a line and when can't be faked: 'by' is the signed-in person, 'at' the server's clock, 'byName' their staff name.
+    function clockStamp() { return request.resource.data.by == request.auth.uid && request.resource.data.at == request.time
+      && request.resource.data.get('byName', '') == clockMe().get('name', ''); }
+
     match /workers/{id} {
       allow read: if clockUser();
       // v7: only the office, or a supervisor with the owner's "Can add new workers" tick (staff.clockAdd), adds workers.
       allow create: if clockAdd() && request.resource.data.createdBy == request.auth.uid && request.resource.data.name is string;
-      // Office edits anything; a supervisor may only give a worker a card.
-      allow update: if clockOffice() || (clockUser() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['cardId']));
+      // Office edits anything; a supervisor may only give a worker a card; idDocId is set once, when the ID photo is filed.
+      allow update: if clockOffice() || (clockUser() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['cardId']))
+        || (clockAdd() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['idDocId'])
+            && resource.data.get('idDocId', '') == '' && request.resource.data.idDocId is string && request.resource.data.idDocId.size() <= 40);
       allow delete: if false;
     }
-    // ID photos: only the office reads them (POPIA). Supervisors may add one with a new worker.
+    // ID photos: only the office reads them (POPIA). Supervisors may add one with a new worker, with the worker's consent.
     match /workerFiles/{id} {
       allow read: if clockOffice();
-      allow create: if clockAdd() && request.resource.data.by == request.auth.uid;
+      allow create: if clockAdd() && request.resource.data.by == request.auth.uid && request.resource.data.get('consent', false) == true;
       allow update: if clockOffice();
       allow delete: if false;
+    }
+    // v8 (worker file): employment lines, documents (files in Storage) and history log. Office only to read;
+    // nothing is deleted: employment lines are ended, documents hidden, history corrected by a new line.
+    // No medical / health kinds: special personal information is not kept in the Clock.
+    match /employment/{id} {
+      allow read: if clockOffice();
+      allow create: if clockOffice() && clockStamp()
+        && request.resource.data.workerId is string && request.resource.data.start is string && request.resource.data.start.size() == 10
+        && request.resource.data.end is string && (request.resource.data.end == '' || request.resource.data.end >= request.resource.data.start)
+        && request.resource.data.job.size() <= 80 && request.resource.data.note.size() <= 300;
+      // Ending is done once, by the person signed in, now; the last day can't be before the first or after a planned end.
+      allow update: if clockOffice() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['end', 'endReason', 'endedAt', 'endedBy'])
+        && resource.data.get('endedAt', null) == null
+        && request.resource.data.endedBy == request.auth.uid && request.resource.data.endedAt == request.time
+        && request.resource.data.end is string && request.resource.data.end.size() == 10 && request.resource.data.end >= resource.data.start
+        && (resource.data.end == '' || request.resource.data.end <= resource.data.end);
+      allow delete: if false;
+    }
+    match /workerDocs/{id} {
+      allow read: if clockOffice();
+      // The file path must be this worker's folder and this kind, so a record can't point at someone else's file.
+      allow create: if clockAdd() && clockStamp() && request.resource.data.workerId is string
+        && request.resource.data.kind in ['id', 'contract', 'certificate', 'other']
+        && (clockOffice() || request.resource.data.kind == 'id')
+        && request.resource.data.path.matches('orgs/' + orgId + '/workers/' + request.resource.data.workerId + '/' + request.resource.data.kind + '-.*')
+        && request.resource.data.name.size() <= 60 && request.resource.data.note.size() <= 200;
+      allow update: if clockOffice() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hidden', 'hiddenBy', 'hiddenAt'])
+        && request.resource.data.hidden == true && request.resource.data.hiddenBy == request.auth.uid && request.resource.data.hiddenAt == request.time;
+      allow delete: if false;
+    }
+    match /workerLog/{id} {
+      allow read: if clockOffice();
+      allow create: if clockStamp() && request.resource.data.workerId is string
+        && request.resource.data.date is string && request.resource.data.date.size() == 10
+        && request.resource.data.text is string && request.resource.data.text.size() <= 500
+        && request.resource.data.kind in ['note', 'ppe', 'training', 'warning', 'other']
+        && (clockOffice() || (clockUser() && request.resource.data.kind in ['note', 'ppe']));
+      allow update, delete: if false;
+    }
+    // Every time someone opens a worker's document: who and when. Written once, never changed.
+    match /docAccess/{id} {
+      allow read: if clockOffice();
+      allow create: if clockOffice() && request.resource.data.by == request.auth.uid && request.resource.data.at == request.time;
+      allow update, delete: if false;
     }
     match /clockCards/{serial} { allow read: if clockUser() || clockScan(); allow write: if clockUser(); }
     match /clockTags/{serial} { allow read: if clockUser(); allow write: if clockOffice(); }
