@@ -32,7 +32,7 @@ export const db = initializeFirestore(app, { localCache: persistentLocalCache({ 
 if (EMU) { connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true }); connectFirestoreEmulator(db, "127.0.0.1", 8080); }
 
 const col = n => collection(db, "orgs", ORG_ID, n), ref = (n, id) => doc(db, "orgs", ORG_ID, n, id);
-export const state = { user: null, me: null, farms: [], teams: [], acts: [], blocks: {}, workers: [], cards: {}, tags: {}, settings: {}, rates: [], staff: [], crewNames: {}, ready: 0 };
+export const state = { user: null, me: null, farms: [], teams: [], acts: [], blocks: {}, workers: [], cards: {}, tags: {}, settings: {}, rates: [], staff: [], employment: [], crewNames: {}, ready: 0 };
 const listeners = new Set(), subs = [];
 export const onChange = fn => (listeners.add(fn), () => listeners.delete(fn));
 const emit = w => listeners.forEach(fn => fn(w));
@@ -88,6 +88,8 @@ function startAll() {
   sub(col("clockTags"), s => { state.tags = {}; s.docs.forEach(d => state.tags[d.id] = d.data()); }, 128);
   sub(ref("meta", "clock"), s => state.settings = s.exists() ? s.data() : {}, 256);
   sub(col("clockRates"), s => state.rates = rows(s).sort((a, b) => String(a.unit).localeCompare(String(b.unit)) || String(b.from).localeCompare(String(a.from))), 1024);
+  // Employment lines (office only): not needed to start, so they don't hold up the first screen.
+  if (isOffice()) sub(col("employment"), s => state.employment = rows(s), 0);
   if (isOwner()) sub(col("staff"), s => state.staff = rows(s).sort((a, b) => a.name.localeCompare(b.name)), 512);
 }
 
@@ -187,8 +189,12 @@ export async function saveWorker(w, photo) {
   if (photo) data.hasIdPhoto = true;
   const b = writeBatch(db);
   b.set(r, data, { merge: true });
-  if (photo) b.set(ref("workerFiles", r.id), { idPhoto: photo, at: serverTimestamp(), by: state.user.uid });
+  if (photo) b.set(ref("workerFiles", r.id), { idPhoto: photo, consent: true, at: serverTimestamp(), by: state.user.uid });
   b.commit().catch(err => console.warn("worker", err.code));
+  // With signal, the ID photo also goes into file storage with the worker's other documents. Offline it waits in
+  // workerFiles (which syncs later) and the office copies it over with "Copy ID photos to file storage".
+  if (photo && navigator.onLine) uploadWorkerFile(r.id, dataUrlToBlob(photo), { kind: "id", name: "ID photo.jpg" })
+    .then(docId => updateDoc(r, { idDocId: docId })).catch(err => console.warn("id photo upload", err.code || err.message));
   return r.id;
 }
 export async function idPhoto(workerId) { try { const s = await getDoc(ref("workerFiles", workerId)); return s.exists() ? s.data().idPhoto : ""; } catch (e) { return ""; } }
@@ -272,4 +278,105 @@ export async function shrinkPhoto(file, max = 1400) {
   let q = 0.72, url = c.toDataURL("image/jpeg", q);
   while (url.length > 700000 && q > 0.3) { q -= 0.12; url = c.toDataURL("image/jpeg", q); }
   return url;
+}
+
+// ---------- worker file: employment history, documents and history log (office) ----------
+//   employment/{id} {workerId, type, start "YYYY-MM-DD", end "" or date, job, payType, rate, rateUnit hour|day|month|unit,
+//                    hoursWeek, note, docId, by, byName, at; when ended: endedAt, endedBy, endReason}
+//   workerDocs/{id} {workerId, kind id|contract|certificate|other, name, path, mime, size, note, at, by, byName, hidden}
+// Health / medical records are deliberately NOT kept here (special personal information: needs consent and a separate store).
+//   workerLog/{id}  {workerId, kind note|warning|training|ppe|other, text, date, at, by, byName}
+// Nothing is overwritten or deleted: a change is a new line, an employment line is ended, a wrong document is hidden.
+// Files live in Firebase Storage under orgs/{org}/workers/{workerId}/ (office only) – never in a sheet or Drive.
+export const EMP_TYPES = [["permanent", "Permanent"], ["seasonal", "Seasonal"], ["fixed", "Fixed term"], ["casual", "Casual / daily"]];
+export const RATE_UNITS = [["hour", "per hour"], ["day", "per day"], ["month", "per month"], ["unit", "per unit (piece)"]];
+export const END_REASONS = [["ended", "Contract ended"], ["resigned", "Resigned"], ["dismissed", "Dismissed"], ["absconded", "Stopped coming"], ["retired", "Retired"], ["other", "Other"]];
+export const DOC_KINDS = [["id", "ID copy"], ["contract", "Signed contract"], ["certificate", "Certificate / training"], ["other", "Other"]];
+export const LOG_KINDS = [["note", "Note"], ["ppe", "PPE issued"], ["training", "Training"], ["warning", "Warning"], ["other", "Other"]];
+
+// The employment line that applies on a date (default today), or null.
+export function currentEmployment(workerId, date = today()) {
+  return state.employment.filter(e => e.workerId === workerId && e.start <= date && (!e.end || e.end >= date))
+    .sort((a, b) => String(b.start).localeCompare(String(a.start)))[0] || null;
+}
+export const employmentOf = workerId => state.employment.filter(e => e.workerId === workerId).sort((a, b) => String(b.start).localeCompare(String(a.start)));
+
+export async function addEmployment(e) {
+  const d = { workerId: e.workerId, type: e.type, start: e.start, end: e.end || "", job: String(e.job || "").trim().slice(0, 80),
+    payType: e.payType || "hourly", rate: Math.round((+e.rate || 0) * 100) / 100, rateUnit: e.rateUnit || "hour", hoursWeek: +e.hoursWeek || 0,
+    note: String(e.note || "").trim().slice(0, 300), docId: e.docId || "", by: state.user.uid, byName: state.me?.name || "", at: serverTimestamp() };
+  if (!d.workerId || !/^\d{4}-\d{2}-\d{2}$/.test(d.start)) throw new Error("Pick the start date.");
+  if (d.end && d.end < d.start) throw new Error("The end date is before the start date.");
+  const r = doc(col("employment")); await setDoc(r, d); return r.id;
+}
+export async function endEmployment(id, end, reason) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(end)) throw new Error("Pick the last working day.");
+  const e = state.employment.find(x => x.id === id);
+  if (e?.endedAt) throw new Error("That employment line was already ended.");
+  if (e && end < e.start) throw new Error("The last day is before the first day.");
+  if (e?.end && end > e.end) throw new Error(`The last day can't be after the planned end (${e.end}). Add a new line to extend.`);
+  await updateDoc(ref("employment", id), { end, endReason: reason || "ended", endedAt: serverTimestamp(), endedBy: state.user.uid });
+}
+
+// Documents and history log for one worker, live. Returns a function that stops listening.
+export function watchWorkerFile(workerId, cb) {
+  const out = { docs: [], log: [] }, offs = [];
+  offs.push(onSnapshot(query(col("workerDocs"), where("workerId", "==", workerId)), s => { out.docs = rows(s).filter(d => !d.hidden).sort((a, b) => (b.at?.seconds || 0) - (a.at?.seconds || 0)); cb(out); }, () => cb(out)));
+  offs.push(onSnapshot(query(col("workerLog"), where("workerId", "==", workerId)), s => { out.log = rows(s).sort((a, b) => String(b.date).localeCompare(String(a.date)) || (b.at?.seconds || 0) - (a.at?.seconds || 0)); cb(out); }, () => cb(out)));
+  return () => offs.forEach(f => f());
+}
+export async function addLog(workerId, kind, text, date = today()) {
+  text = String(text || "").trim().slice(0, 500);
+  if (!text) throw new Error("Type what happened.");
+  await setDoc(doc(col("workerLog")), { workerId, kind, text, date, at: serverTimestamp(), by: state.user.uid, byName: state.me?.name || "" });
+}
+
+let storageMod = null;
+async function storage() {
+  storageMod ||= await import("https://www.gstatic.com/firebasejs/11.0.2/firebase-storage.js");
+  return { ...storageMod, st: storageMod.getStorage(app) };
+}
+export function dataUrlToBlob(u) {
+  const [head, b64] = String(u).split(","), mime = (head.match(/data:([^;]+)/) || [])[1] || "image/jpeg";
+  const bin = atob(b64), a = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+  return new Blob([a], { type: mime });
+}
+// Put a file in the worker's documents. Needs signal (files don't queue like scans do).
+export async function uploadWorkerFile(workerId, file, { kind = "other", name = "", note = "" } = {}) {
+  if (!navigator.onLine) throw new Error("No signal. Documents need signal to upload.");
+  if (file.size > 20 * 1024 * 1024) throw new Error("That file is over 20 MB.");
+  if (!/^(image\/(jpeg|png|webp)|application\/pdf)$/.test(file.type || "")) throw new Error("Only photos (JPEG, PNG) and PDFs can be stored.");
+  const clean = String(name || file.name || kind).replace(/[^\w. -]/g, "").slice(0, 60) || kind;
+  const path = `orgs/${ORG_ID}/workers/${workerId}/${kind}-${Date.now()}-${clean}`;
+  const { st, ref: sref, uploadBytes } = await storage();
+  await uploadBytes(sref(st, path), file, { contentType: file.type || "application/octet-stream" });
+  const r = doc(col("workerDocs"));
+  await setDoc(r, { workerId, kind, name: clean, path, mime: file.type || "", size: file.size || 0, note: String(note || "").slice(0, 200), at: serverTimestamp(), by: state.user.uid, byName: state.me?.name || "" });
+  return r.id;
+}
+// Opens through the security rules (getBlob), never a download link: those links work for anyone who has them, forever.
+// Every open is logged (docAccess) so the office can see who looked at an ID copy or contract.
+export async function openWorkerFile(d) {
+  const { st, ref: sref, getBlob } = await storage();
+  const blob = await getBlob(sref(st, d.path));
+  setDoc(doc(col("docAccess")), { docId: d.id, workerId: d.workerId, by: state.user.uid, at: serverTimestamp() }).catch(err => console.warn("docAccess", err.code));
+  return URL.createObjectURL(blob);
+}
+export const hideWorkerDoc = id => updateDoc(ref("workerDocs", id), { hidden: true, hiddenBy: state.user.uid, hiddenAt: serverTimestamp() });
+
+// ID photos taken offline (or before v8) sit in workerFiles: copy them into file storage with the other documents.
+export const idPhotosToCopy = () => state.workers.filter(w => w.hasIdPhoto && !w.idDocId);
+export async function copyIdPhotos(progress = () => {}) {
+  const list = idPhotosToCopy(); let done = 0, failed = 0;
+  for (const w of list) {
+    try {
+      const s = await getDoc(ref("workerFiles", w.id));
+      if (!s.exists() || !s.data().idPhoto) { failed++; continue; }
+      const id = await uploadWorkerFile(w.id, dataUrlToBlob(s.data().idPhoto), { kind: "id", name: "ID photo.jpg" });
+      await updateDoc(ref("workers", w.id), { idDocId: id }); done++;
+    } catch (e) { failed++; }
+    progress(done, failed, list.length);
+  }
+  return { done, failed, total: list.length };
 }

@@ -380,20 +380,26 @@ let peopleFilter = "all";
 function peopleHtml() {
   const q = U.q.toLowerCase(), act = S.state.workers.filter(w => w.active !== false);
   const l = S.state.workers.filter(w => (!q || (w.name + " " + w.no + " " + w.idNumber).toLowerCase().includes(q))
-    && (peopleFilter === "all" ? w.active !== false : peopleFilter === "nocard" ? w.active !== false && !w.cardId : peopleFilter === "nophoto" ? w.active !== false && !w.hasIdPhoto : w.active === false));
+    && (peopleFilter === "all" ? w.active !== false : peopleFilter === "nocard" ? w.active !== false && !w.cardId : peopleFilter === "nophoto" ? w.active !== false && !w.hasIdPhoto : peopleFilter === "noemp" ? w.active !== false && !S.currentEmployment(w.id) : w.active === false));
   return `<div class="pad"><h2>Workers</h2>
     ${S.canAddWorkers() ? `<button id="w-new" class="big">＋ New worker (scan the ID)</button>` : `<p class="muted small">You can give workers their cards. Adding new workers needs the owner's "Can add new workers" tick.</p>`}
     <p class="muted small">${act.length} active · ${act.filter(w => !w.cardId).length} without a card · ${act.filter(w => !w.hasIdPhoto).length} without an ID photo</p>
     <input id="w-q" placeholder="Search name, number or ID" value="${esc(U.q)}">
-    <div class="chips">${[["all", "Everyone"], ["nocard", "No card"], ["nophoto", "No ID photo"]].concat(S.isOffice() ? [["inactive", "Inactive"]] : []).map(([k, l]) => `<button class="chip ${peopleFilter === k ? "on" : ""}" data-pf="${k}">${l}</button>`).join("")}</div>
-    <div class="list">${l.slice(0, 300).map(w => `<button class="row ${w.active === false ? "dim" : ""}" data-ew="${w.id}"><b>${esc(w.name)}</b><small>${esc(w.no || "")}${w.cardId ? " · 🪪" : " · no card"}${w.hasIdPhoto ? "" : " · no ID photo"}</small></button>`).join("") || `<p class="muted">Nobody here.</p>`}</div></div>`;
+    ${S.isOffice() && S.idPhotosToCopy().length ? `<button id="w-copyid" class="ghost">Copy ${S.idPhotosToCopy().length} ID photos to file storage</button>` : ""}
+    <div class="chips">${[["all", "Everyone"], ["nocard", "No card"], ["nophoto", "No ID photo"]].concat(S.isOffice() ? [["noemp", "No employment"], ["inactive", "Inactive"]] : []).map(([k, l]) => `<button class="chip ${peopleFilter === k ? "on" : ""}" data-pf="${k}">${l}</button>`).join("")}</div>
+    <div class="list">${l.slice(0, 300).map(w => `<button class="row ${w.active === false ? "dim" : ""}" data-ew="${w.id}"><b>${esc(w.name)}</b><small>${esc(w.no || "")}${w.cardId ? " · 🪪" : " · no card"}${w.hasIdPhoto ? "" : " · no ID photo"}${S.isOffice() && w.active !== false && !S.currentEmployment(w.id) ? " · no employment" : ""}</small></button>`).join("") || `<p class="muted">Nobody here.</p>`}</div></div>`;
 }
 function wirePeople() {
   $("#w-q").oninput = e => { U.q = e.target.value; const pos = e.target.selectionStart; render(); $("#w-q").focus(); $("#w-q").setSelectionRange(pos, pos); };
   document.querySelectorAll("[data-pf]").forEach(b => b.onclick = () => { peopleFilter = b.dataset.pf; render(); });
   $("#w-new") && ($("#w-new").onclick = () => workerForm({ farmId: U.farmId }));
   // Office edits everything; a supervisor can give an existing worker a card.
-  document.querySelectorAll("[data-ew]").forEach(b => b.onclick = () => { const w = S.worker(b.dataset.ew); if (S.isOffice()) workerForm({ ...w }); else cardSheet(w); });
+  document.querySelectorAll("[data-ew]").forEach(b => b.onclick = () => { const w = S.worker(b.dataset.ew); if (S.isOffice()) workerFile(w.id); else cardSheet(w); });
+  $("#w-copyid") && ($("#w-copyid").onclick = async () => {
+    const btn = $("#w-copyid"); btn.disabled = true;
+    const r = await S.copyIdPhotos((d, f, n) => { btn.textContent = `Copying… ${d + f} of ${n}`; });
+    toast(`${r.done} ID photos copied${r.failed ? `, ${r.failed} not (try again with signal)` : ""}.`, !r.failed); render();
+  });
 }
 // Tap a card for one worker (used by the worker form and the supervisor's card sheet).
 async function tapCardFor(name, done) {
@@ -412,7 +418,8 @@ async function tapCardFor(name, done) {
 }
 function cardSheet(w) {
   sheet(() => `<h3>${esc(w.name)}</h3><p class="muted small">${esc(w.no || "")} ${w.cardId ? "· has a card" : "· no card yet"}</p>
-    <button id="cs-tap" class="big">📶 ${w.cardId ? "Give a new card (old one stops working)" : "Tap their card now"}</button><button id="cs-x" class="ghost">Close</button>`, () => {
+    <button id="cs-tap" class="big">📶 ${w.cardId ? "Give a new card (old one stops working)" : "Tap their card now"}</button><button id="cs-log" class="ghost">＋ Note or PPE issued</button><button id="cs-x" class="ghost">Close</button>`, () => {
+    $("#cs-log").onclick = () => logSheet(w.id, ["note", "ppe"], () => cardSheet(w));
     $("#cs-x").onclick = () => { stopScan(); closeSheet(); };
     $("#cs-tap").onclick = () => tapCardFor(w.name, async serial => { try { await S.linkCard(serial, w.id); toast(`Card given to ${w.name}.`); closeSheet(); } catch (e) { toast(e.message, false); } });
   });
@@ -424,6 +431,7 @@ function workerForm(w = {}) {
   const teams = S.state.teams;
   sheet(() => `<h3>${f.id ? "Edit worker" : "New worker"}</h3>
     <label class="photo">${photo ? `<img src="${photo}" alt="ID">` : f.hasIdPhoto ? "📷 ID photo on file – tap to replace" : "📷 Take a photo of the ID book or card"}<input type="file" accept="image/*" capture="environment" id="f-ph" hidden></label>
+    ${photo ? `<label class="check"><input type="checkbox" id="f-cons" ${f.cons ? "checked" : ""}> I told the worker why we keep a copy of their ID (employment records, BCEA and UIF) and that only the office can see it, and they agreed.</label>` : ""}
     <label class="photo scanid">🔎 Read the ID barcode – back of the smart ID card, or the barcode in the ID book<input type="file" accept="image/*" capture="environment" id="f-bc" hidden></label>
     <p class="small muted" id="f-bcmsg">${f._bc ? esc(f._bc) : "Fills in the name and ID number. The barcode photo is not kept."}</p>
     <label>ID number <input id="f-id" inputmode="numeric" maxlength="13" value="${esc(f.idNumber || "")}"></label><p class="small" id="f-idok"></p>
@@ -437,7 +445,7 @@ function workerForm(w = {}) {
       <button id="f-card" class="ghost">📶 ${f.cardId ? "Tap a different card" : "Tap card now"}</button></div>
     <div class="btns"><button id="f-ok" class="big">Save worker</button></div>
     ${f.id ? "" : `<button id="f-next" class="ghost">Save and add the next worker</button>`}<button id="f-x" class="ghost">Cancel</button>`, () => {
-    const keep = () => Object.assign(f, { idNumber: $("#f-id").value, name: $("#f-name").value, no: $("#f-no").value, teamId: $("#f-team").value, payType: $("#f-pay").value, phone: $("#f-ph2").value, active: $("#f-act") ? $("#f-act").checked : true });
+    const keep = () => Object.assign(f, { idNumber: $("#f-id").value, name: $("#f-name").value, no: $("#f-no").value, teamId: $("#f-team").value, payType: $("#f-pay").value, phone: $("#f-ph2").value, cons: $("#f-cons") ? $("#f-cons").checked : f.cons, active: $("#f-act") ? $("#f-act").checked : true });
     const check = () => { const v = $("#f-id").value.replace(/\D/g, ""); if (!v) { $("#f-idok").textContent = ""; return null; } const p = parseSaId(v); $("#f-idok").className = "small " + (p.ok ? "ok" : "err"); $("#f-idok").textContent = p.ok ? `✔ Born ${p.dob} · ${p.sex === "M" ? "male" : "female"}${p.citizen ? "" : " · permanent resident"}` : p.why; return p; };
     check(); $("#f-id").oninput = check;
     $("#f-ph").onchange = async e => { const file = e.target.files[0]; if (!file) return; keep(); try { photo = await S.shrinkPhoto(file); } catch (er) { toast("Couldn't read that photo.", false); } render(); };
@@ -460,6 +468,7 @@ function workerForm(w = {}) {
       keep(); const p = check();
       if (f.idNumber && p && !p.ok && !confirm(p.why + " Save anyway?")) return;
       if (!f.id && !photo && !confirm("No ID photo yet. Save without it?")) return;
+      if (photo && !$("#f-cons")?.checked) return toast("Tick that the worker agreed to the ID copy, or remove the photo.", false);
       try {
         stopScan();
         delete f._bc;
@@ -471,6 +480,119 @@ function workerForm(w = {}) {
     };
     $("#f-ok").onclick = () => save(false);
     $("#f-next") && ($("#f-next").onclick = () => save(true));
+  });
+}
+
+// ---------- worker file (office): details, employment history, documents, history log ----------
+const optList = (list, cur) => list.map(([k, l]) => `<option value="${k}" ${cur === k ? "selected" : ""}>${l}</option>`).join("");
+const lbl = (list, k) => (list.find(x => x[0] === k) || [k, k])[1];
+const fmtRate = e => e.rate ? `R${Number(e.rate).toFixed(2)} ${lbl(S.RATE_UNITS, e.rateUnit)}` : "";
+let fileOff = null;
+function workerFile(wid) {
+  const w = S.worker(wid); if (!w) return;
+  let data = { docs: [], log: [] }, loaded = false;
+  fileOff?.(); fileOff = S.watchWorkerFile(wid, d => { data = d; loaded = true; if (U.sheet?.kind === "file") render(); });
+  sheet(() => {
+    const cur = S.currentEmployment(wid), all = S.employmentOf(wid), past = all.filter(e => e !== cur);
+    return `<h3>${esc(w.name)}</h3>
+    <p class="muted small">${esc(w.no || "no number")} · ID ${esc(w.idNumber || "–")}${w.dob ? ` · born ${esc(w.dob)}` : ""} · ${w.cardId ? "has a card" : "no card"}${w.active === false ? " · inactive" : ""}</p>
+    <div class="btns"><button id="wf-edit" class="ghost">Edit details</button><button id="wf-card" class="ghost">📶 Card</button></div>
+    <p class="lbl">Employment</p>
+    ${cur ? `<div class="row flat"><span><b>${esc(lbl(S.EMP_TYPES, cur.type))}</b>${cur.job ? " · " + esc(cur.job) : ""}<br><small>from ${esc(cur.start)}${cur.end ? " to " + esc(cur.end) : ""} · ${esc(fmtRate(cur))}${cur.hoursWeek ? ` · ${cur.hoursWeek} h/week` : ""}</small></span></div>`
+      : `<p class="warn">No employment line for today. Add one (start date, type, rate) before they clock.</p>`}
+    <div class="btns"><button id="wf-emp" class="ghost">＋ Add employment</button>${cur ? `<button id="wf-end" class="ghost">End employment</button>` : ""}</div>
+    ${past.length ? `<details><summary class="small">Earlier lines (${past.length})</summary>${past.map(e => `<div class="row flat"><small>${esc(lbl(S.EMP_TYPES, e.type))}${e.job ? " · " + esc(e.job) : ""} · ${esc(e.start)} to ${esc(e.end || "…")} · ${esc(fmtRate(e))}${e.endReason ? " · " + esc(lbl(S.END_REASONS, e.endReason)) : ""}</small></div>`).join("")}</details>` : ""}
+    <p class="lbl">Documents</p>
+    <div class="list">${data.docs.map(d => `<div class="row flat"><span>${esc(lbl(S.DOC_KINDS, d.kind))} <small>${esc(d.name)}${d.at?.seconds ? " · " + new Date(d.at.seconds * 1000).toLocaleDateString("en-CA") : ""}</small></span><span><button class="mini" data-open-doc="${d.id}">Open</button></span></div>`).join("") || `<p class="muted small">${loaded ? "No documents yet." : "Loading…"}</p>`}</div>
+    <button id="wf-doc" class="ghost">＋ Add a document (photo or PDF)</button>
+    <p class="lbl">History</p>
+    <div class="list">${data.log.slice(0, 30).map(l => `<div class="row flat"><small><b>${esc(l.date)}</b> · ${esc(lbl(S.LOG_KINDS, l.kind))}: ${esc(l.text)} <span class="muted">– ${esc(l.byName || "")}</span></small></div>`).join("") || `<p class="muted small">${loaded ? "Nothing logged yet." : "Loading…"}</p>`}</div>
+    <button id="wf-log" class="ghost">＋ Add to history</button>
+    <button id="wf-x" class="ghost">Close</button>`;
+  }, () => {
+    const close = () => { fileOff?.(); fileOff = null; closeSheet(); };
+    $("#wf-x").onclick = close;
+    $("#wf-edit").onclick = () => { fileOff?.(); fileOff = null; workerForm({ ...S.worker(wid) }); };
+    $("#wf-card").onclick = () => { fileOff?.(); fileOff = null; cardSheet(S.worker(wid)); };
+    $("#wf-emp").onclick = () => empSheet(wid);
+    $("#wf-end") && ($("#wf-end").onclick = () => endEmpSheet(wid, S.currentEmployment(wid)));
+    $("#wf-doc").onclick = () => docSheet(wid);
+    $("#wf-log").onclick = () => logSheet(wid, S.LOG_KINDS.map(x => x[0]), () => workerFile(wid));
+    document.querySelectorAll("[data-open-doc]").forEach(b => b.onclick = async () => {
+      const d = data.docs.find(x => x.id === b.dataset.openDoc); if (!d) return;
+      const win = window.open("", "_blank");
+      try { const url = await S.openWorkerFile(d); if (win) win.location = url; else location.href = url; setTimeout(() => URL.revokeObjectURL(url), 60000); } catch (e) { win?.close(); toast(navigator.onLine ? "Couldn't open that file." : "Opening a document needs signal.", false); }
+    });
+  }, false, "file");
+}
+function empSheet(wid) {
+  const w = S.worker(wid), set = S.settings(), prev = S.employmentOf(wid)[0];
+  const f = { type: prev?.type || "seasonal", start: S.today(), end: "", job: prev?.job || "", payType: w.payType || "hourly", rate: prev?.rate || set.minWage, rateUnit: prev?.rateUnit || "hour", hoursWeek: prev?.hoursWeek || 45, note: "" };
+  sheet(() => `<h3>Employment: ${esc(w.name)}</h3>
+    <label>Type <select id="e-type">${optList(S.EMP_TYPES, f.type)}</select></label>
+    <label>First day <input type="date" id="e-start" value="${f.start}"></label>
+    <label>Last day <small>(empty = open-ended)</small> <input type="date" id="e-end" value="${f.end}"></label>
+    <label>Job <input id="e-job" value="${esc(f.job)}" placeholder="e.g. General farm worker, Tractor driver"></label>
+    <label>Pay <select id="e-pay">${optList([["hourly", "Hourly"], ["piece", "Piece work"], ["both", "Hourly and piece"]], f.payType)}</select></label>
+    <div class="btns"><label>Rate (R) <input id="e-rate" inputmode="decimal" value="${f.rate}"></label><label>&nbsp;<select id="e-unit">${optList(S.RATE_UNITS, f.rateUnit)}</select></label></div>
+    <label>Ordinary hours a week <input id="e-hours" inputmode="numeric" value="${f.hoursWeek}"></label>
+    <label>Note <input id="e-note" placeholder="Optional"></label>
+    <p class="muted small">A change (new season, new rate, new job) is a new line from its first day; earlier lines stay as history. The minimum wage is R${Number(set.minWage).toFixed(2)} an hour.</p>
+    <div class="btns"><button id="e-ok" class="big">Save</button></div><button id="e-x" class="ghost">Cancel</button>`, () => {
+    $("#e-x").onclick = () => workerFile(wid);
+    $("#e-ok").onclick = async () => {
+      const e = { workerId: wid, type: $("#e-type").value, start: $("#e-start").value, end: $("#e-end").value, job: $("#e-job").value, payType: $("#e-pay").value, rate: $("#e-rate").value.replace(",", "."), rateUnit: $("#e-unit").value, hoursWeek: $("#e-hours").value, note: $("#e-note").value };
+      if ((e.type === "fixed" || e.type === "seasonal") && !e.end && !confirm("A seasonal or fixed-term line normally has a last day. Save without one?")) return;
+      if (e.rateUnit === "hour" && +e.rate < set.minWage && !confirm(`R${e.rate} an hour is below the minimum wage (R${Number(set.minWage).toFixed(2)}). Save anyway?`)) return;
+      // A line that is still running on the new first day ends the day before, so only one line applies on any day.
+      const open = S.employmentOf(wid).find(x => x.start < e.start && (!x.end || x.end >= e.start));
+      try {
+        if (open) { const d = new Date(e.start + "T12:00:00"); d.setDate(d.getDate() - 1); await S.endEmployment(open.id, d.toLocaleDateString("en-CA"), "changed"); }
+        await S.addEmployment(e); toast("Employment saved."); workerFile(wid);
+      } catch (er) { toast(er.message, false); }
+    };
+  });
+}
+function endEmpSheet(wid, cur) {
+  sheet(() => `<h3>End employment: ${esc(S.worker(wid).name)}</h3>
+    <label>Last working day <input type="date" id="x-end" value="${S.today()}"></label>
+    <label>Why <select id="x-why">${optList(S.END_REASONS, "ended")}</select></label>
+    <p class="muted small">The line stays in their history. Mark them inactive under Edit details when they have left.</p>
+    <div class="btns"><button id="x-ok" class="big">End</button></div><button id="x-x" class="ghost">Cancel</button>`, () => {
+    $("#x-x").onclick = () => workerFile(wid);
+    $("#x-ok").onclick = async () => { try { await S.endEmployment(cur.id, $("#x-end").value, $("#x-why").value); toast("Employment ended."); workerFile(wid); } catch (e) { toast(e.message, false); } };
+  });
+}
+function docSheet(wid) {
+  let file = null;
+  sheet(() => `<h3>Add a document</h3>
+    <label>What is it <select id="d-kind">${optList(S.DOC_KINDS, "contract")}</select></label>
+    <label class="photo">${file ? `📄 ${esc(file.name)} <small>(${Math.round(file.size / 1024)} KB)</small>` : "📷 Take a photo or pick a PDF"}<input type="file" accept="image/jpeg,image/png,image/webp,application/pdf" id="d-file" hidden></label>
+    <label>Note <input id="d-note" placeholder="Optional, e.g. season 2026-27"></label>
+    <p class="muted small">Stored with this worker's file. Only the office can open it.</p>
+    <div class="btns"><button id="d-ok" class="big">Upload</button></div><button id="d-x" class="ghost">Cancel</button>`, () => {
+    $("#d-x").onclick = () => workerFile(wid);
+    $("#d-file").onchange = e => { file = e.target.files[0] || null; const k = $("#d-kind").value, n = $("#d-note").value; render(); $("#d-kind").value = k; $("#d-note").value = n; };
+    $("#d-ok").onclick = async () => {
+      if (!file) return toast("Pick the photo or PDF first.", false);
+      const btn = $("#d-ok"); btn.disabled = true; btn.textContent = "Uploading…";
+      try {
+        const up = file.type.startsWith("image/") ? S.dataUrlToBlob(await S.shrinkPhoto(file)) : file;
+        await S.uploadWorkerFile(wid, up, { kind: $("#d-kind").value, name: file.name, note: $("#d-note").value });
+        toast("Document saved."); workerFile(wid);
+      } catch (e) { toast(e.message, false); btn.disabled = false; btn.textContent = "Upload"; }
+    };
+  });
+}
+function logSheet(wid, kinds, back) {
+  sheet(() => `<h3>Add to ${esc(S.worker(wid).name)}'s history</h3>
+    <label>What <select id="l-kind">${optList(S.LOG_KINDS.filter(([k]) => kinds.includes(k)), kinds[0])}</select></label>
+    <label>Date <input type="date" id="l-date" value="${S.today()}"></label>
+    <label>Details <input id="l-text" placeholder="e.g. gumboots and gloves, size 8"></label>
+    <p class="muted small">History can't be changed or deleted later; add a new line to correct it.</p>
+    <div class="btns"><button id="l-ok" class="big">Save</button></div><button id="l-x" class="ghost">Cancel</button>`, () => {
+    $("#l-x").onclick = back;
+    $("#l-ok").onclick = async () => { try { await S.addLog(wid, $("#l-kind").value, $("#l-text").value, $("#l-date").value); toast("Saved."); back(); } catch (e) { toast(e.message, false); } };
   });
 }
 
