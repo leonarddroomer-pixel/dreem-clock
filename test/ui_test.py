@@ -29,7 +29,7 @@ with sync_playwright() as pw:
     b = pw.chromium.launch(args=["--no-proxy-server"])
     ctx = b.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=2, service_workers="block")
     ctx.add_init_script(init)
-    for m in ["app", "auth", "firestore"]:
+    for m in ["app", "auth", "firestore", "storage"]:
         ctx.route(f"https://www.gstatic.com/firebasejs/11.0.2/firebase-{m}.js", lambda r, req=None, m=m: r.fulfill(path=f"/home/claude/dreem-clock/test/fake/firebase-{m}.js", content_type="text/javascript"))
     p = ctx.new_page(); p.on("dialog", lambda d: d.accept()); p.on("pageerror", lambda e: errors.append(str(e))); p.on("console", lambda m: m.type == "error" and errors.append(m.text))
     p.on("requestfailed", lambda r: print("FAIL", r.url, r.failure)); p.goto("http://localhost:8765/index.html?emu=1", wait_until="commit"); p.wait_for_selector("#who option[value=pieter]", state="attached")
@@ -44,7 +44,12 @@ with sync_playwright() as pw:
     p.evaluate("window.__nextCard = 'ec99'"); p.click("#f-card"); p.wait_for_timeout(200); shot(p, "02-new-worker")
     assert "Card ready" in p.inner_text(".sheet")
     p.click("#f-next"); p.wait_for_timeout(300)
-    p.fill("#f-name", "Piet Later"); p.click("#f-ok"); p.wait_for_timeout(300)
+    p.fill("#f-name", "Piet Later")
+    # v8.1: an ID photo needs the worker's consent tick before it saves
+    p.set_input_files("#f-ph", "/home/claude/dreem-clock/test/id_book.png"); p.wait_for_selector("#f-cons"); p.click("#f-ok"); p.wait_for_timeout(200)
+    assert p.query_selector("#f-name"), "saved without consent"
+    p.check("#f-cons"); p.click("#f-ok"); p.wait_for_timeout(400)
+    assert p.evaluate("Object.values(window.__fakeDB).some(v => v.idPhoto && v.consent === true)")
     # ID barcode: a photo of the smart ID card's barcode fills in the name and ID number (ZXing in headless Chromium)
     p.click("#w-new"); p.wait_for_selector("#f-bc", state="attached")
     p.set_input_files("#f-bc", "/home/claude/dreem-clock/test/id_smart.jpg"); p.wait_for_function("document.querySelector('#f-bcmsg') && !document.querySelector('#f-bcmsg').textContent.includes('Reading')", timeout=30000); p.wait_for_timeout(200); shot(p, "02c-id-barcode")
@@ -135,6 +140,33 @@ with sync_playwright() as pw:
     sip = [l for l in csv.splitlines() if "Sipho" in l and l.split(",")[6]]
     paidS = float([l for l in pay.splitlines() if "Sipho" in l][0].split(",")[6])
     assert abs(sum(float(l.split(",")[6]) for l in sip) - paidS) < 0.011, (sip, paidS)
+    # WORKER FILE (office): employment line, a document in file storage, history; ID photos copied to file storage
+    p.click("[data-tab=people]"); p.wait_for_selector("[data-pf=noemp]"); p.click("[data-pf=noemp]"); p.wait_for_timeout(150)
+    assert "Sipho Dlamini" in p.inner_text("main")
+    p.click("[data-ew=w1]"); p.wait_for_selector("#wf-emp"); assert "No employment line" in p.inner_text(".sheet")
+    p.click("#wf-emp"); p.wait_for_selector("#e-ok"); p.select_option("#e-type", "seasonal"); p.fill("#e-start", "2026-11-01"); p.fill("#e-end", "2027-04-30"); p.fill("#e-job", "General farm worker"); p.fill("#e-rate", "31.50"); p.click("#e-ok"); p.wait_for_selector("#wf-emp")
+    emp = p.evaluate("Object.values(window.__fakeDB).find(v => v.workerId === 'w1' && v.type === 'seasonal')")
+    assert emp and emp["rate"] == 31.5 and emp["end"] == "2027-04-30", emp
+    p.click("#wf-emp"); p.wait_for_selector("#e-ok"); p.fill("#e-start", "2026-12-15"); p.fill("#e-end", "2027-04-30"); p.fill("#e-rate", "33"); p.click("#e-ok"); p.wait_for_selector("#wf-emp")
+    lines = p.evaluate("Object.values(window.__fakeDB).filter(v => v.workerId === 'w1' && v.rateUnit).map(v => v.start + '>' + v.end + '@' + v.rate).sort()")
+    assert lines == ["2026-11-01>2026-12-14@31.5", "2026-12-15>2027-04-30@33"], lines
+    p.click("#wf-doc"); p.wait_for_selector("#d-file", state="attached"); p.set_input_files("#d-file", "/home/claude/dreem-clock/test/id_book.png"); p.wait_for_timeout(200); p.click("#d-ok"); p.wait_for_selector("#wf-doc"); p.wait_for_timeout(300)
+    assert any("/workers/w1/contract-" in k for k in p.evaluate("Object.keys(window.__fakeFiles)")), p.evaluate("Object.keys(window.__fakeFiles)")
+    assert "Signed contract" in p.inner_text(".sheet"), p.inner_text(".sheet")
+    # v8.1: a PDF uploads too, and opening a document goes through the rules (no download link) and is logged
+    p.click("#wf-doc"); p.wait_for_selector("#d-file", state="attached"); p.select_option("#d-kind", "certificate"); p.set_input_files("#d-file", "/home/claude/dreem-clock/test/contract.pdf"); p.wait_for_timeout(200); p.click("#d-ok"); p.wait_for_selector("#wf-doc"); p.wait_for_timeout(300)
+    assert any("/workers/w1/certificate-" in k for k in p.evaluate("Object.keys(window.__fakeFiles)")), "PDF upload"
+    assert "Medical" not in p.inner_text(".sheet")
+    p.click("[data-open-doc]"); p.wait_for_timeout(400)
+    acc = p.evaluate("Object.entries(window.__fakeDB).filter(([k]) => k.includes('/docAccess/')).map(([k, v]) => v.workerId)")
+    assert acc == ["w1"], acc
+    for pg in p.context.pages[1:]: pg.close()
+    p.click("#wf-log"); p.wait_for_selector("#l-ok"); p.select_option("#l-kind", "warning"); p.fill("#l-text", "Late three times this week"); p.click("#l-ok"); p.wait_for_selector("#wf-log"); p.wait_for_timeout(200); shot(p, "14-worker-file")
+    assert "Late three times" in p.inner_text(".sheet")
+    p.click("#wf-x"); p.wait_for_timeout(100)
+    if p.query_selector("#w-copyid"): p.click("#w-copyid"); p.wait_for_timeout(800)
+    assert not p.evaluate("Object.entries(window.__fakeDB).filter(([k, v]) => k.includes('/workers/') && v.hasIdPhoto && !v.idDocId).length"), "ID photos copied"
+    p.click("[data-tab=office]"); p.wait_for_timeout(200)
     p.click("[data-ot=rates]"); p.wait_for_selector("#rt-add"); p.select_option("#rt-block", "C6"); p.fill("#rt-rate", "35"); p.click("#rt-add"); p.wait_for_timeout(300); shot(p, "13b-rates")
     assert "R35.00" in p.inner_text("main")
     p.click("[data-ot=access]"); p.wait_for_selector("#a-new"); shot(p, "15-office-access")
